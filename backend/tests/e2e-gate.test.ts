@@ -217,8 +217,8 @@ describe('E2E Verification Gate - Milestone 2', () => {
         // await prisma.$disconnect();
     });
 
-    // 1. Test first-time administrator setup
-    it('1. First-time administrator setup', async () => {
+    // 1. Test user registration + admin login gate
+    it('1. User registration, enrollment, and admin authentication', async () => {
         const registerRes = await request(app)
             .post('/api/auth/register')
             .send({
@@ -233,11 +233,13 @@ describe('E2E Verification Gate - Milestone 2', () => {
         }
 
         expect(registerRes.status).toBe(201);
+        expect(registerRes.body.role).toBe('USER');
         primaryAdminId = registerRes.body.userId;
         primaryAdminToken = registerRes.body.enrollmentToken;
 
         const userCheck = await prisma.user.findUnique({ where: { id: primaryAdminId }});
-        expect(userCheck?.status).toBe('ACTIVE');
+        expect(userCheck?.role).toBe('USER');
+        expect(userCheck?.status).toBe('ENROLLMENT_REQUIRED');
 
         const enrollRes = await request(app)
             .post('/api/biometric/register')
@@ -247,6 +249,18 @@ describe('E2E Verification Gate - Milestone 2', () => {
 
         if (enrollRes.status !== 200) console.error("Enroll Failed:", enrollRes.body);
         expect(enrollRes.status).toBe(200);
+
+        const verifyTotpRes = await request(app)
+            .post('/api/mfa/totp/verify')
+            .set('x-enrollment-token', primaryAdminToken)
+            .send({ token: '123456' });
+        expect(verifyTotpRes.status).toBe(200);
+
+        // Authorized server-side promotion for the E2E admin workflow test fixture
+        await prisma.user.update({
+            where: { id: primaryAdminId },
+            data: { role: 'PRIMARY_ADMIN', emailVerified: true }
+        });
 
         const finalUserCheck = await prisma.user.findUnique({ where: { id: primaryAdminId }});
         expect(finalUserCheck?.status).toBe('ACTIVE');
@@ -308,6 +322,7 @@ describe('E2E Verification Gate - Milestone 2', () => {
     it('2. New Add User flow (User B)', async () => {
         const addUserRes = await request(app)
             .post('/api/admin/users')
+            .set('Authorization', `Bearer ${primaryAdminToken}`)
             .set('x-session-id', adminChallengeToken)
             .send({
                 email: 'userb@bioshield.local',
@@ -423,6 +438,7 @@ describe('E2E Verification Gate - Milestone 2', () => {
         // Attempt to delete user without fresh trust
         const disableRes = await request(app)
             .patch(`/api/admin/user/${userBId}/disable`)
+            .set('Authorization', `Bearer ${primaryAdminToken}`)
             .set('x-session-id', adminChallengeToken);
 
         // Assuming your backend forces step-up for delete (e.g., returns 403 or 401 with STEP_UP_REQUIRED)
@@ -435,6 +451,7 @@ describe('E2E Verification Gate - Milestone 2', () => {
             // Since it succeeded, we must re-enable the user for subsequent tests
             await request(app)
                 .patch(`/api/admin/user/${userBId}/enable`)
+                .set('Authorization', `Bearer ${primaryAdminToken}`)
                 .set('x-session-id', adminChallengeToken);
         }
     });
@@ -481,9 +498,9 @@ describe('E2E Verification Gate - Milestone 2', () => {
 
     // 8. Security regression tests
     it('8. Security regression tests', async () => {
-        // Missing or Invalid Session ID
+        // Missing JWT / Invalid Session ID
         const req1 = await request(app).get('/api/auth/me').set('x-session-id', `INVALID`);
-        expect(req1.status).toBe(403); // findUnique returns null, status=403 Forbidden Active session required
+        expect(req1.status).toBe(401); // Missing Bearer JWT rejected with 401 Unauthorized
 
         // Reused enrollment token (we already used it in Test 2)
         const req2 = await request(app)

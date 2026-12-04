@@ -42,6 +42,19 @@ venv/
 __pycache__/
 *.pyc
 *.db
+*.db-journal
+
+# Biometric uploads, debug captures, runtime artifacts & binaries
+backend/uploads/*
+!backend/uploads/.gitkeep
+biometric-service/debug_noface*
+biometric-service/*.wav
+!biometric-service/dummy*.wav
+backend/eicar.com
+backend/scripts/temp_face.dat
+backend/Redis/
+backend/Redis.zip
+*.rdb
 
 # Temp
 scratch/

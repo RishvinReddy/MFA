@@ -1,28 +1,15 @@
-import crypto from "crypto";
+import { CryptoService } from "../services/crypto.service";
 
-const algorithm = "aes-256-cbc";
-const key = Buffer.from(process.env.KMS_SECRET || '', "hex");
-const iv = crypto.randomBytes(16);
-
-export function encrypt(text: string) {
-    if (!process.env.KMS_SECRET) {
-        throw new Error("KMS_SECRET is not defined");
-    }
-    const cipher = crypto.createCipheriv(algorithm, key, iv);
-    const encrypted =
-        cipher.update(text, "utf8", "hex") +
-        cipher.final("hex");
-
-    return iv.toString("hex") + ":" + encrypted;
+/**
+ * Encrypts sensitive string data using authenticated AES-256-GCM via CryptoService.
+ */
+export function encrypt(text: string): string {
+    return CryptoService.encryptSecret(text, "kms", 1);
 }
 
-export function decrypt(text: string) {
-    if (!process.env.KMS_SECRET) {
-        throw new Error("KMS_SECRET is not defined");
-    }
-    const [ivHex, encryptedHex] = text.split(':');
-    const ivBuffer = Buffer.from(ivHex, 'hex');
-    const decipher = crypto.createDecipheriv(algorithm, key, ivBuffer);
-    const decrypted = decipher.update(encryptedHex, 'hex', 'utf8') + decipher.final('utf8');
-    return decrypted;
+/**
+ * Decrypts AES-256-GCM payloads via CryptoService.
+ */
+export function decrypt(text: string): string {
+    return CryptoService.decryptSecret(text, "kms");
 }

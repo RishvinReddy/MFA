@@ -215,8 +215,6 @@ export interface LocalProfile {
         cognitive: boolean;
         pin: boolean;
     };
-    // TODO(production): remove _devPin — replace with native secure credential call
-    _devPin?: string;
 }
 
 export interface LocalProfileRegistry {

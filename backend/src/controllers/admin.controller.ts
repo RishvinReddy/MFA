@@ -45,14 +45,28 @@ export const getUsers = async (req: Request, res: Response, next: NextFunction) 
                 email: true,
                 role: true,
                 status: true,
-                createdAt: true
+                mfaEnabled: true,
+                createdAt: true,
+                totpSecret: { select: { id: true } },
+                enrollmentState: {
+                    select: {
+                        faceEnrolled: true,
+                        voiceEnrolled: true,
+                        recoveryConfigured: true,
+                    },
+                },
             }
         });
 
         const formattedUsers = users.map((u: any) => ({
-            ...u,
+            id: u.id,
+            email: u.email,
+            role: u.role,
+            status: u.status,
+            createdAt: u.createdAt,
             isActive: u.status === 'ACTIVE',
-            mfaEnabled: true
+            mfaEnabled: Boolean(u.mfaEnabled && u.totpSecret),
+            enrollmentState: u.enrollmentState,
         }));
 
         res.json({ success: true, data: formattedUsers });
@@ -63,34 +77,60 @@ export const getUsers = async (req: Request, res: Response, next: NextFunction) 
 
 export const createUser = async (req: Request, res: Response, next: NextFunction) => {
     try {
-        const { email, role, fullName, password } = req.body;
+        const { email, role, fullName, firstName, lastName, password } = req.body;
+        if (!email || typeof email !== 'string') {
+            return res.status(400).json({ success: false, message: 'Valid email is required' });
+        }
+        const normalizedEmail = email.trim().toLowerCase();
+        const requestedRole = role || 'USER';
+        const actorRole = req.user?.role;
+        const adminId = req.user?.id || 'admin_system';
 
-        let passwordHash = "$argon2id$v=19$m=65536,t=3,p=1$dummy$dummy";
-        if (password) {
-            passwordHash = await CryptoService.hashPassword(password);
+        if (!['USER', 'ADMIN', 'PRIMARY_ADMIN'].includes(requestedRole)) {
+            return res.status(400).json({ success: false, message: 'Invalid role specified' });
+        }
+        if (requestedRole === 'PRIMARY_ADMIN') {
+            return res.status(403).json({ success: false, message: 'Forbidden: PRIMARY_ADMIN cannot be created via admin user provisioning' });
+        }
+        if (requestedRole === 'ADMIN' && actorRole !== 'PRIMARY_ADMIN') {
+            return res.status(403).json({ success: false, message: 'Forbidden: Only PRIMARY_ADMIN can create ADMIN accounts' });
         }
 
+        const resolvedFullName =
+            fullName?.trim() ||
+            [firstName?.trim(), lastName?.trim()].filter(Boolean).join(' ') ||
+            undefined;
+
+        const passwordToHash = password || CryptoService.generateSecureToken(24);
+        const passwordHash = await CryptoService.hashPassword(passwordToHash);
+
         const rawToken = CryptoService.generateSecureToken(32);
-        const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+        const tokenHash = CryptoService.hashToken(rawToken);
 
-        const adminId = (req as any).user?.id || 'admin_system';
-
-        // 2. Provision User
         const user = await prisma.$transaction(async (tx) => {
             const newUser = await tx.user.create({
                 data: {
-                    email,
-                    fullName,
+                    email: normalizedEmail,
+                    fullName: resolvedFullName,
                     passwordHash,
-                    role: role || 'USER',
+                    role: requestedRole,
                     status: 'ENROLLMENT_REQUIRED'
+                },
+                select: {
+                    id: true,
+                    email: true,
+                    fullName: true,
+                    role: true,
+                    status: true,
+                    mfaEnabled: true,
+                    createdAt: true,
                 }
             });
 
             await tx.enrollmentState.create({
                 data: {
                     userId: newUser.id,
-                    passwordEnrolled: true
+                    passwordEnrolled: Boolean(password)
                 }
             });
 
@@ -99,23 +139,21 @@ export const createUser = async (req: Request, res: Response, next: NextFunction
                     userId: newUser.id,
                     tokenHash,
                     purpose: "INITIAL_ENROLLMENT",
-                    expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000) // 24 hours
+                    expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000)
                 }
             });
 
             return newUser;
         });
 
-        
         await logEvent({
-            action: 'ADMIN_CREATED_USER',
+            action: requestedRole === 'ADMIN' ? 'ADMIN_CREATED_PRIVILEGED_USER' : 'ADMIN_CREATED_USER',
             userId: adminId,
-            metadata: { targetUser: user.id, email: user.email }
+            metadata: { targetUser: user.id, email: user.email, assignedRole: user.role }
         });
 
-        // The raw token is returned exactly once to the admin to give to the user
-        res.json({ 
-            success: true, 
+        res.json({
+            success: true,
             data: user,
             enrollmentToken: rawToken
         });
@@ -141,7 +179,12 @@ export const revokeSession = async (req: Request, res: Response, next: NextFunct
         const { id } = req.params;
         await prisma.authSession.update({
             where: { id },
-            data: { status: 'TERMINATED' }
+            data: { status: 'TERMINATED', isActive: false, revokedAt: new Date(), refreshTokenHash: null }
+        });
+        await logEvent({
+            action: 'ADMIN_REVOKED_SESSION',
+            userId: req.user?.id,
+            metadata: { sessionId: id }
         });
         res.json({ success: true, message: 'Session revoked' });
     } catch (err) {
@@ -165,7 +208,9 @@ export const getAuditLogs = async (req: Request, res: Response, next: NextFuncti
 export const disableUser = async (req: Request, res: Response, next: NextFunction) => {
     try {
         const { id } = req.params;
-        const { isActive } = req.body;
+        if (req.user?.id === id) {
+            return res.status(403).json({ success: false, message: 'Forbidden: Administrators cannot disable their own account' });
+        }
 
         let status = 'DISABLED';
         if (req.body.isActive !== undefined && req.body.isActive) {
@@ -179,10 +224,17 @@ export const disableUser = async (req: Request, res: Response, next: NextFunctio
 
         if (status === 'DISABLED') {
             await prisma.authSession.updateMany({
-                where: { userId: id, status: { in: ['ACTIVE', 'CHALLENGE_REQUIRED', 'STEP_UP_REQUIRED'] } },
-                data: { status: 'TERMINATED' }
+                where: { userId: id, status: { in: ['ACTIVE', 'CHALLENGE_REQUIRED', 'FACE_VERIFIED', 'VOICE_VERIFIED', 'STEP_UP_REQUIRED', 'RESTRICTED'] } },
+                data: { status: 'TERMINATED', isActive: false, revokedAt: new Date(), refreshTokenHash: null }
             });
+            await prisma.refreshToken.deleteMany({ where: { userId: id } });
         }
+
+        await logEvent({
+            action: status === 'DISABLED' ? 'ADMIN_DISABLED_USER' : 'ADMIN_ENABLED_USER',
+            userId: req.user?.id,
+            metadata: { targetUser: id, status }
+        });
 
         res.json({ success: true, message: `User ${status}` });
     } catch (err) {
@@ -197,6 +249,11 @@ export const enableUser = async (req: Request, res: Response, next: NextFunction
             where: { id },
             data: { status: 'ACTIVE' }
         });
+        await logEvent({
+            action: 'ADMIN_ENABLED_USER',
+            userId: req.user?.id,
+            metadata: { targetUser: id }
+        });
         res.json({ success: true });
     } catch (err) {
         next(err);
@@ -206,20 +263,23 @@ export const enableUser = async (req: Request, res: Response, next: NextFunction
 export const forceLogout = async (req: Request, res: Response, next: NextFunction) => {
     try {
         const { id } = req.params;
+        if (req.user?.id === id) {
+            return res.status(403).json({ success: false, message: 'Forbidden: Use /api/auth/logout to end your own session' });
+        }
         await prisma.authSession.updateMany({
-            where: { userId: id, status: { in: ['ACTIVE', 'CHALLENGE_REQUIRED', 'STEP_UP_REQUIRED'] } },
-            data: { status: 'TERMINATED' }
+            where: { userId: id, status: { in: ['ACTIVE', 'CHALLENGE_REQUIRED', 'FACE_VERIFIED', 'VOICE_VERIFIED', 'STEP_UP_REQUIRED', 'RESTRICTED'] } },
+            data: { status: 'TERMINATED', isActive: false, revokedAt: new Date(), refreshTokenHash: null }
         });
 
-        try {
-            if ((prisma as any).refreshToken) {
-                await (prisma as any).refreshToken.deleteMany({
-                    where: { userId: id }
-                });
-            }
-        } catch (e) {
-            logger.warn("RefreshToken delete failed", e);
-        }
+        await prisma.refreshToken.deleteMany({
+            where: { userId: id }
+        });
+
+        await logEvent({
+            action: 'ADMIN_FORCED_LOGOUT',
+            userId: req.user?.id,
+            metadata: { targetUser: id }
+        });
 
         res.json({ success: true, message: "User forced out" });
     } catch (err) {

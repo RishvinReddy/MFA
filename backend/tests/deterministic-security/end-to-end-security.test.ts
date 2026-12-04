@@ -9,9 +9,7 @@ import { PolicyEngineService } from '../../src/services/policy.service';
 import { EvidenceCalibrator } from '../../src/services/calibration.service';
 import { aiEventCoordinator } from '../../src/services/ai';
 import { NormalizedEvidence } from '../../src/types/evidence';
-import jwt from 'jsonwebtoken';
-
-const JWT_SECRET = process.env.JWT_SECRET || 'fallback-secret-for-tests';
+import { generateToken } from '../../src/authUtils';
 
 describe('Phase 3I.2 - End-to-End Security Validation', () => {
     let testUser: any;
@@ -26,6 +24,7 @@ describe('Phase 3I.2 - End-to-End Security Validation', () => {
             data: {
                 email: `test-${Date.now()}@example.com`,
                 passwordHash: 'hashed_password',
+                status: 'ACTIVE',
                 biometricProfile: {
                     create: {
                         faceTemplate: 'mock-face-template',
@@ -47,7 +46,7 @@ describe('Phase 3I.2 - End-to-End Security Validation', () => {
         });
         sessionId = session.id;
 
-        validToken = jwt.sign({ id: testUser.id, sessionId, purpose: 'SESSION' }, JWT_SECRET, { expiresIn: '1h' });
+        validToken = generateToken({ id: testUser.id, email: testUser.email, role: testUser.role, sessionId });
     };
 
     beforeAll(() => {
@@ -285,7 +284,7 @@ describe('Phase 3I.2 - End-to-End Security Validation', () => {
 
                 // Enforce verification
                 const apiRes = await request(app).get('/api/auth/me').set('Authorization', `Bearer ${validToken}`);
-                expect(apiRes.status).toBe(401);
+                expect(apiRes.status).toBe(403);
             }
         );
     });
@@ -329,10 +328,11 @@ describe('Phase 3I.2 - End-to-End Security Validation', () => {
 
     it('I-15 - Logout', async () => {
         await setupSession('TRUSTED', 'ACTIVE');
-        await request(app).post('/api/auth/logout').set('Authorization', `Bearer ${validToken}`);
+        const logoutRes = await request(app).post('/api/auth/logout').set('Authorization', `Bearer ${validToken}`);
+        expect(logoutRes.status).toBe(200);
         
         const res = await request(app).get('/api/auth/me').set('Authorization', `Bearer ${validToken}`);
-        expect(res.status).toBe(401);
+        expect(res.status).toBe(403);
     });
 
     it('I-16 - AI unavailable', async () => {

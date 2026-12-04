@@ -31,27 +31,22 @@ export function cosineSimilarity(emb1: number[], emb2: number[]): number {
 }
 
 export const registerBiometric = async (req: Request, res: Response) => {
-    try {
-        let userId = (req as any).user?.id;
-        const enrollmentToken = req.headers['x-enrollment-token'] as string;
-
-        if (enrollmentToken) {
-            const hash = crypto.createHash('sha256').update(enrollmentToken).digest('hex');
-            const tokenRecord = await prisma.enrollmentToken.findFirst({
-                where: { tokenHash: hash, expiresAt: { gt: new Date() } }
-            });
-            if (!tokenRecord) {
-                return res.status(403).json({ success: false, message: "Invalid or expired enrollment token" });
+    const files = (req.files as { [fieldname: string]: Express.Multer.File[] }) || {};
+    const cleanupUploadedFiles = () => {
+        for (const group of Object.values(files)) {
+            for (const f of group || []) {
+                if (f?.path && fs.existsSync(f.path)) {
+                    try { fs.unlinkSync(f.path); } catch { /* ignore */ }
+                }
             }
-            userId = tokenRecord.userId;
         }
+    };
 
+    try {
+        const userId = req.user?.id;
         if (!userId) {
             return res.status(401).json({ success: false, message: "Unauthorized: Missing user context or enrollment token" });
         }
-
-        const files = req.files as { [fieldname: string]: Express.Multer.File[] };
-        const body = req.body;
 
         const updateData: any = {};
 
@@ -71,11 +66,9 @@ export const registerBiometric = async (req: Request, res: Response) => {
                 });
             }
 
-            // Protect with AES-256-GCM
             const encrypted = CryptoService.encryptTemplate(JSON.stringify(faceResult.metadata?.rawEmbedding));
             updateData.faceTemplate = encrypted;
             faceEnrolled = true;
-            fs.unlinkSync(files['face'][0].path);
         }
 
         // 2. Enroll Voice
@@ -91,11 +84,9 @@ export const registerBiometric = async (req: Request, res: Response) => {
                 });
             }
 
-            // Protect with AES-256-GCM
             const encryptedVoice = CryptoService.encryptTemplate(JSON.stringify(voiceResult.metadata?.rawEmbedding));
             updateData.voiceTemplate = encryptedVoice;
             voiceEnrolled = true;
-            fs.unlinkSync(files['voice'][0].path);
         }
 
         if (!faceEnrolled && !voiceEnrolled) {
@@ -137,25 +128,31 @@ export const registerBiometric = async (req: Request, res: Response) => {
     } catch (error: any) {
         logger.error("Registration Error:", error);
         res.status(500).json({ message: error.message || "Internal Server Error" });
+    } finally {
+        cleanupUploadedFiles();
     }
 };
 
 export const validateVoiceSample = async (req: Request, res: Response) => {
-    try {
-        let userId = (req as any).user?.id;
-        const enrollmentToken = req.headers['x-enrollment-token'] as string;
+    const files = (req.files as { [fieldname: string]: Express.Multer.File[] }) || {};
+    const cleanupUploadedFiles = () => {
+        for (const group of Object.values(files)) {
+            for (const f of group || []) {
+                if (f?.path && fs.existsSync(f.path)) {
+                    try { fs.unlinkSync(f.path); } catch { /* ignore */ }
+                }
+            }
+        }
+    };
 
-        if (enrollmentToken) {
-            const hash = crypto.createHash('sha256').update(enrollmentToken).digest('hex');
-            const tokenRecord = await prisma.enrollmentToken.findFirst({
-                where: { tokenHash: hash, expiresAt: { gt: new Date() } }
-            });
-            if (tokenRecord) userId = tokenRecord.userId;
+    try {
+        const userId = req.user?.id;
+        if (!userId) {
+            return res.status(401).json({ success: false, message: "Unauthorized: Missing user context" });
         }
 
         const { challengeId, nonce } = req.body;
         if (!challengeId || !nonce) {
-            console.error(`[validateVoiceSample Debug] Missing challengeId (${challengeId}) or nonce (${nonce})`);
             return res.status(400).json({ success: false, message: "Missing challenge phrase context." });
         }
 
@@ -164,21 +161,16 @@ export const validateVoiceSample = async (req: Request, res: Response) => {
             const verifyChallengeResult = await ChallengeService.verifyAndConsumeChallenge(challengeId, nonce, undefined, userId);
             targetPhrase = verifyChallengeResult.sequence[0];
         } catch (e: any) {
-            console.error(`[validateVoiceSample Debug] verifyAndConsumeChallenge failed: ${e.message}`);
             return res.status(400).json({ success: false, message: e.message || "Invalid or expired challenge." });
         }
 
-        const files = req.files as { [fieldname: string]: Express.Multer.File[] };
         if (!files['voice']?.[0]) {
-            console.error(`[validateVoiceSample Debug] Missing voice file. req.files keys: ${Object.keys(files || {})}`);
             return res.status(400).json({ success: false, message: "VOICE_AUDIO_INVALID" });
         }
 
         const voiceResult = await BiometricService.extractVoice(files['voice'][0].path, true);
-        fs.unlinkSync(files['voice'][0].path);
 
         if (voiceResult.status !== 'PASS' || !voiceResult.metadata?.rawEmbedding) {
-            console.error(`[validateVoiceSample Debug] Extract voice failed. Status: ${voiceResult.status}, Embedding present: ${!!voiceResult.metadata?.rawEmbedding}`);
             return res.status(400).json({ success: false, message: "VOICE_EMBEDDING_INVALID" });
         }
 
@@ -195,24 +187,14 @@ export const validateVoiceSample = async (req: Request, res: Response) => {
         return res.json({ success: true, sample: encryptedEmbedding });
     } catch (e: any) {
         return res.status(500).json({ success: false, message: e.message || "Internal Server Error" });
+    } finally {
+        cleanupUploadedFiles();
     }
 };
 
 export const finalizeVoiceEnrollment = async (req: Request, res: Response) => {
     try {
-        let userId = (req as any).user?.id;
-        const enrollmentToken = req.headers['x-enrollment-token'] as string;
-
-        if (enrollmentToken) {
-            const hash = crypto.createHash('sha256').update(enrollmentToken).digest('hex');
-            const tokenRecord = await prisma.enrollmentToken.findFirst({
-                where: { tokenHash: hash, expiresAt: { gt: new Date() } }
-            });
-            if (!tokenRecord) {
-                return res.status(403).json({ success: false, message: "Invalid or expired enrollment token" });
-            }
-            userId = tokenRecord.userId;
-        }
+        const userId = req.user?.id;
 
         if (!userId) {
             return res.status(401).json({ success: false, message: "Unauthorized: Missing user context or enrollment token" });
@@ -657,5 +639,70 @@ export const revokeBiometric = async (req: Request, res: Response) => {
 };
 
 export const getBiometricStats = async (req: Request, res: Response) => {
-    res.json({ success: true, stats: { totalEnrolled: 0 } });
+    const totalEnrolled = await prisma.biometricProfile.count();
+    res.json({ success: true, stats: { totalEnrolled } });
+};
+
+export const getBiometricHealth = async (req: Request, res: Response) => {
+    try {
+        const health = await BiometricService.getHealth();
+        res.json(health);
+    } catch (error: any) {
+        logger.warn('[Biometric Health] Biometric service unreachable:', error.message);
+        res.status(503).json({
+            status: 'unavailable',
+            service: 'bioshield-biometric-engine',
+            faceDetector: 'unavailable',
+            faceEmbeddingModel: 'unavailable',
+            voiceModel: 'unavailable',
+        });
+    }
+};
+
+export const analyzeBiometricFrame = async (req: Request, res: Response) => {
+    const file = req.file;
+    try {
+        if (!file) {
+            return res.status(400).json({ status: 'error', message: 'Image frame is required', face_count: 0, quality_metrics: {} });
+        }
+        const requestId = (req.headers['x-request-id'] as string) || '';
+        const data = await BiometricService.analyzeFrame(file.path, requestId);
+        return res.json(data);
+    } catch (error: any) {
+        logger.warn('[Analyze Frame] Proxy failed:', error.message);
+        return res.status(503).json({ status: 'error', message: 'Biometric frame analysis unavailable', face_count: 0, quality_metrics: {} });
+    } finally {
+        if (file?.path && fs.existsSync(file.path)) {
+            try { fs.unlinkSync(file.path); } catch { /* ignore */ }
+        }
+    }
+};
+
+export const extractFaceFeatures = async (req: Request, res: Response) => {
+    const file = req.file;
+    try {
+        if (!file) {
+            return res.status(400).json({ error: { code: 'INVALID_IMAGE', message: 'Image file is required.' } });
+        }
+        const data = await BiometricService.extractFaceRaw(file.path);
+        // Never return raw biometric embedding vectors to untrusted client JS
+        return res.json({
+            success: true,
+            embeddingExtracted: Array.isArray(data.embedding) && data.embedding.length > 0,
+            vectorDim: data.vector_dim || (Array.isArray(data.embedding) ? data.embedding.length : 0),
+            faceCount: data.faceCount || data.face_count || 1,
+            quality: data.quality,
+            quality_metrics: data.quality_metrics,
+            engine: data.engine || 'InsightFace',
+        });
+    } catch (error: any) {
+        if (error.response) {
+            return res.status(error.response.status).json(error.response.data);
+        }
+        return res.status(503).json({ error: { code: 'BIOMETRIC_ENGINE_UNAVAILABLE', message: 'Biometric engine unavailable' } });
+    } finally {
+        if (file?.path && fs.existsSync(file.path)) {
+            try { fs.unlinkSync(file.path); } catch { /* ignore */ }
+        }
+    }
 };

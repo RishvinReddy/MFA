@@ -22,6 +22,29 @@ export interface FaceQualityMetrics {
 
 export class BiometricService {
 
+    static async getHealth(): Promise<any> {
+        const response = await axios.get(`${BIOMETRIC_URL}/health`, { timeout: 3500 });
+        return response.data;
+    }
+
+    static async analyzeFrame(filePath: string, requestId: string = ''): Promise<any> {
+        const form = new FormData();
+        form.append('file', fs.createReadStream(filePath));
+        const response = await axios.post(`${BIOMETRIC_URL}/analyze-frame`, form, {
+            headers: {
+                ...form.getHeaders(),
+                'x-biometric-api-key': process.env.BIOMETRIC_API_KEY || '',
+                ...(requestId ? { 'x-request-id': requestId } : {}),
+            },
+            timeout: 10000,
+        });
+        return response.data;
+    }
+
+    static async extractFaceRaw(filePath: string): Promise<any> {
+        return this.executeWithBackoff('POST', '/extract-face', filePath, false, 'FACE');
+    }
+
     private static async executeWithBackoff(
         method: 'POST',
         endpoint: string,

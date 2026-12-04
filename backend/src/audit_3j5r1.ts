@@ -38,7 +38,6 @@ async function runRealDBRaceAudit() {
                 email: `race_test_${Date.now()}_${i}@test.com`,
                 passwordHash: 'hash',
                 role: 'USER',
-                mfaSecretEnc: 'secret',
                 biometricProfile: {
                     create: {
                         faceTemplate: 'yes',

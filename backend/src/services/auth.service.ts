@@ -1,126 +1,261 @@
 import prisma from '../prisma';
 import { AppError } from '../middleware';
-import { generateToken, generateRefreshToken, verifyRefreshToken, hashRefreshToken } from '../authUtils';
+import { generateToken, generateRefreshToken, hashRefreshToken } from '../authUtils';
 import { logEvent } from './audit.service';
 import { CryptoService } from './crypto.service';
 import speakeasy from 'speakeasy';
 import QRCode from 'qrcode';
-import { registerSchema } from '../validators/auth.validator';
+import { registerSchema, bootstrapAdminSchema } from '../validators/auth.validator';
 
 export class AuthService {
-    
-    // First-Time Admin Setup or Admin-Invited User Enrollment
-    async register(data: unknown) {
-        const parsed = registerSchema.parse(data);
-
-        const existingUser = await prisma.user.findUnique({
-            where: { email: parsed.email },
-        });
-
-        if (existingUser && existingUser.status !== 'ENROLLMENT_REQUIRED') {
-            throw new AppError(400, "User already exists");
+    /**
+     * Public self-registration.
+     * Security invariant: always creates a standard USER in ENROLLMENT_REQUIRED state.
+     * Never accepts client-supplied roles and never overwrites an existing user.
+     */
+    async register(data: unknown, ipAddress: string = 'unknown') {
+        if (data && typeof data === 'object' && ('role' in data || 'status' in data || 'emailVerified' in data || 'mfaEnabled' in data)) {
+            throw new AppError(403, 'Forbidden: Role or privilege assignment is not permitted on public registration.');
         }
 
-        const passwordHash = await CryptoService.hashPassword(parsed.password);
+        const parsed = registerSchema.parse(data);
+        const normalizedEmail = parsed.email.trim().toLowerCase();
 
-        const mfaSecret = speakeasy.generateSecret({
-            length: 20,
-            name: `BioShield (${parsed.email})`,
+        const existingUser = await prisma.user.findUnique({
+            where: { email: normalizedEmail },
         });
 
-        const encryptedSecret = CryptoService.encryptTemplate(mfaSecret.base32);
+        if (existingUser) {
+            throw new AppError(400, 'User already exists');
+        }
 
-        // Update if exists (from admin invite), else create (primary admin setup)
+        const fullName =
+            parsed.fullName?.trim() ||
+            [parsed.firstName?.trim(), parsed.lastName?.trim()].filter(Boolean).join(' ') ||
+            undefined;
+
+        const passwordHash = await CryptoService.hashPassword(parsed.password);
+        const mfaSecret = speakeasy.generateSecret({
+            length: 20,
+            name: `BioShield (${normalizedEmail})`,
+        });
+        const encryptedTotp = CryptoService.encryptTotpSecret(mfaSecret.base32, 1);
+
         const user = await prisma.$transaction(async (tx) => {
-            const userData = {
-                email: parsed.email,
-                fullName: parsed.fullName,
-                passwordHash,
-                mfaSecretEnc: encryptedSecret,
-                mfaEnabled: true,
-                emailVerified: true,
-                status: "ACTIVE" as any, // Cast to any to bypass TS complaining about Prisma enum if not fully synced
-                role: existingUser ? existingUser.role : "PRIMARY_ADMIN" as any
-            };
-
-            const dbUser = existingUser 
-                ? await tx.user.update({ where: { id: existingUser.id }, data: userData })
-                : await tx.user.create({ data: userData });
-
-            await tx.totpSecret.upsert({
-                where: { userId: dbUser.id },
-                update: { secret: mfaSecret.base32 },
-                create: { userId: dbUser.id, secret: mfaSecret.base32 }
+            const dbUser = await tx.user.create({
+                data: {
+                    email: normalizedEmail,
+                    fullName,
+                    passwordHash,
+                    mfaEnabled: true,
+                    emailVerified: false,
+                    status: 'ENROLLMENT_REQUIRED',
+                    role: 'USER',
+                },
             });
 
-            await tx.enrollmentState.upsert({
-                where: { userId: dbUser.id },
-                update: { passwordEnrolled: true },
-                create: { userId: dbUser.id, passwordEnrolled: true }
+            await tx.totpSecret.create({
+                data: {
+                    userId: dbUser.id,
+                    secretCiphertext: encryptedTotp,
+                    keyVersion: 1,
+                },
+            });
+
+            await tx.enrollmentState.create({
+                data: {
+                    userId: dbUser.id,
+                    passwordEnrolled: true,
+                },
             });
 
             await tx.auditLog.create({
                 data: {
                     userId: dbUser.id,
-                    action: "USER_REGISTERED",
-                    metadata: JSON.stringify({ method: "password_setup" }),
-                    ipAddress: "127.0.0.1"
-                }
+                    action: 'USER_REGISTERED',
+                    metadata: { method: 'public_registration', assignedRole: 'USER' },
+                    ipAddress,
+                },
             });
 
             return dbUser;
         });
 
         const rawToken = CryptoService.generateSecureToken(32);
-        const tokenHash = require('crypto').createHash('sha256').update(rawToken).digest('hex');
-        
+        const tokenHash = CryptoService.hashToken(rawToken);
+
         await prisma.enrollmentToken.create({
             data: {
                 userId: user.id,
                 tokenHash,
-                purpose: "INITIAL_ENROLLMENT",
-                expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000)
-            }
+                purpose: 'INITIAL_ENROLLMENT',
+                expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+            },
         });
 
         const qrCode = await QRCode.toDataURL(mfaSecret.otpauth_url!);
 
         return {
-            message: "User registered successfully",
+            message: 'User registered successfully',
             userId: user.id,
+            role: user.role,
             qrCode,
-            enrollmentToken: rawToken
+            enrollmentToken: rawToken,
         };
     }
-    async login(email: string, password: string, metadata: any) {
-        // 1. Find User
-        const user = await prisma.user.findUnique({ where: { email } });
 
-        // 1.1 Check if User Exists
-        if (!user) {
-            await CryptoService.verifyPassword("$argon2id$v=19$m=65536,t=3,p=1$dummy$dummy", password);
+    /**
+     * Secure, one-time, concurrency-safe Primary Administrator bootstrap.
+     * Requires explicit server-side BOOTSTRAP_ADMIN_TOKEN configuration.
+     */
+    async bootstrapPrimaryAdmin(data: unknown, providedBootstrapToken: string | undefined, ipAddress: string = 'unknown') {
+        const configuredToken = process.env.BOOTSTRAP_ADMIN_TOKEN;
+        if (!configuredToken || configuredToken.length < 16) {
+            throw new AppError(403, 'Primary administrator bootstrap is disabled (server bootstrap token not configured).');
+        }
+        if (!providedBootstrapToken || !CryptoService.constantTimeEqual(providedBootstrapToken, configuredToken)) {
             await logEvent({
-                action: "LOGIN_FAILED",
-                userId: "unknown",
-                metadata: { email, reason: "User not found", ip: metadata.ip }
+                action: 'BOOTSTRAP_ADMIN_UNAUTHORIZED',
+                metadata: { ip: ipAddress },
+            });
+            throw new AppError(403, 'Forbidden: Invalid bootstrap token.');
+        }
+
+        const parsed = bootstrapAdminSchema.parse(data);
+        const normalizedEmail = parsed.email.trim().toLowerCase();
+        const fullName =
+            parsed.fullName?.trim() ||
+            [parsed.firstName?.trim(), parsed.lastName?.trim()].filter(Boolean).join(' ') ||
+            'Primary Administrator';
+
+        const passwordHash = await CryptoService.hashPassword(parsed.password);
+        const mfaSecret = speakeasy.generateSecret({
+            length: 20,
+            name: `BioShield (${normalizedEmail})`,
+        });
+        const encryptedTotp = CryptoService.encryptTotpSecret(mfaSecret.base32, 1);
+
+        let adminUser;
+        try {
+            adminUser = await prisma.$transaction(async (tx) => {
+                const existingBootstrap = await tx.systemBootstrap.findUnique({ where: { id: 'singleton' } });
+                if (existingBootstrap) {
+                    throw new AppError(409, 'Conflict: Primary administrator has already been bootstrapped.');
+                }
+
+                const existingPrimary = await tx.user.findFirst({ where: { role: 'PRIMARY_ADMIN' } });
+                if (existingPrimary) {
+                    throw new AppError(409, 'Conflict: A primary administrator account already exists.');
+                }
+
+                const existingEmail = await tx.user.findUnique({ where: { email: normalizedEmail } });
+                if (existingEmail) {
+                    throw new AppError(400, 'User with this email already exists.');
+                }
+
+                const createdUser = await tx.user.create({
+                    data: {
+                        email: normalizedEmail,
+                        fullName,
+                        passwordHash,
+                        role: 'PRIMARY_ADMIN',
+                        status: 'ACTIVE',
+                        emailVerified: true,
+                        mfaEnabled: true,
+                    },
+                });
+
+                // Singleton primary key enforces atomic one-time execution across concurrent requests
+                await tx.systemBootstrap.create({
+                    data: {
+                        id: 'singleton',
+                        primaryAdminId: createdUser.id,
+                    },
+                });
+
+                await tx.totpSecret.create({
+                    data: {
+                        userId: createdUser.id,
+                        secretCiphertext: encryptedTotp,
+                        keyVersion: 1,
+                    },
+                });
+
+                await tx.enrollmentState.create({
+                    data: {
+                        userId: createdUser.id,
+                        passwordEnrolled: true,
+                        recoveryConfigured: true,
+                    },
+                });
+
+                await tx.auditLog.create({
+                    data: {
+                        userId: createdUser.id,
+                        action: 'PRIMARY_ADMIN_BOOTSTRAPPED',
+                        metadata: { email: normalizedEmail, role: 'PRIMARY_ADMIN' },
+                        ipAddress,
+                    },
+                });
+
+                return createdUser;
+            });
+        } catch (err: any) {
+            if (err instanceof AppError) throw err;
+            if (err?.code === 'P2002') {
+                throw new AppError(409, 'Conflict: Primary administrator bootstrap already completed.');
+            }
+            throw err;
+        }
+
+        const rawToken = CryptoService.generateSecureToken(32);
+        const tokenHash = CryptoService.hashToken(rawToken);
+        await prisma.enrollmentToken.create({
+            data: {
+                userId: adminUser.id,
+                tokenHash,
+                purpose: 'INITIAL_ENROLLMENT',
+                expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+            },
+        });
+
+        const qrCode = await QRCode.toDataURL(mfaSecret.otpauth_url!);
+
+        return {
+            message: 'Primary administrator bootstrapped successfully',
+            userId: adminUser.id,
+            role: adminUser.role,
+            qrCode,
+            enrollmentToken: rawToken,
+        };
+    }
+
+    async login(email: string, password: string, metadata: any) {
+        const normalizedEmail = email.trim().toLowerCase();
+        const user = await prisma.user.findUnique({ where: { email: normalizedEmail } });
+
+        if (!user) {
+            await CryptoService.verifyPassword('$argon2id$v=19$m=65536,t=3,p=1$dummy$dummy', password);
+            await logEvent({
+                action: 'LOGIN_FAILED',
+                userId: undefined,
+                metadata: { email: normalizedEmail, reason: 'User not found', ip: metadata.ip },
             });
             throw new AppError(401, 'Invalid credentials');
         }
 
-        // 1.2 Account States
         if (user.status === 'DISABLED') {
-            throw new AppError(403, "Account disabled");
+            throw new AppError(403, 'Account disabled');
         }
         if (user.status === 'LOCKED' || (user.lockedUntil && user.lockedUntil > new Date())) {
-            throw new AppError(403, "Account locked");
+            throw new AppError(403, 'Account locked');
         }
 
-        // 2. Verify Password
         const result = await CryptoService.verifyPassword(user.passwordHash, password);
 
         if (result.valid && user.status === 'ENROLLMENT_REQUIRED') {
             const rawToken = CryptoService.generateSecureToken(32);
-            const tokenHash = require('crypto').createHash('sha256').update(rawToken).digest('hex');
+            const tokenHash = CryptoService.hashToken(rawToken);
 
             await prisma.enrollmentToken.deleteMany({ where: { userId: user.id } });
 
@@ -128,26 +263,28 @@ export class AuthService {
                 data: {
                     userId: user.id,
                     tokenHash,
-                    purpose: "INITIAL_ENROLLMENT",
-                    expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000)
-                }
+                    purpose: 'INITIAL_ENROLLMENT',
+                    expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+                },
             });
 
             await logEvent({
-                action: "ENROLLMENT_RECOVERY_STARTED",
+                action: 'ENROLLMENT_RECOVERY_STARTED',
                 userId: user.id,
-                metadata: { email, ip: metadata.ip }
+                metadata: { email: normalizedEmail, ip: metadata.ip },
             });
 
             return {
                 requiresEnrollment: true,
                 userId: user.id,
-                enrollmentToken: rawToken
+                enrollmentToken: rawToken,
             };
-        }        if (!result.valid) {
+        }
+
+        if (!result.valid) {
             const attempts = user.failedAttempts + 1;
-            let updateData: any = { failedAttempts: attempts };
-            
+            const updateData: any = { failedAttempts: attempts };
+
             if (attempts >= 5) {
                 updateData.lockedUntil = new Date(Date.now() + 15 * 60 * 1000);
                 updateData.status = 'LOCKED';
@@ -156,36 +293,34 @@ export class AuthService {
             await prisma.user.update({ where: { id: user.id }, data: updateData });
 
             await logEvent({
-                action: "LOGIN_FAILED",
+                action: 'LOGIN_FAILED',
                 userId: user.id,
-                metadata: { email, reason: `Invalid password (Attempt ${attempts}/5)`, ip: metadata.ip }
+                metadata: { email: normalizedEmail, reason: `Invalid password (Attempt ${attempts}/5)`, ip: metadata.ip },
             });
             throw new AppError(401, 'Invalid credentials');
         }
 
-        // 3. SUCCESSFUL PASSWORD - Reset lockouts & Handle Rehash
         let newPasswordHash = user.passwordHash;
         if (result.needsRehash) {
             newPasswordHash = await CryptoService.hashPassword(password);
             await logEvent({
-                action: "PASSWORD_REHASHED",
+                action: 'PASSWORD_REHASHED',
                 userId: user.id,
-                metadata: { algorithm: "argon2id" }
+                metadata: { algorithm: 'argon2id' },
             });
         }
 
         await prisma.user.update({
             where: { id: user.id },
-            data: { 
-                failedAttempts: 0, 
-                lockedUntil: null, 
+            data: {
+                failedAttempts: 0,
+                lockedUntil: null,
                 status: 'ACTIVE',
-                ...(result.needsRehash && { passwordHash: newPasswordHash })
-            }
+                ...(result.needsRehash && { passwordHash: newPasswordHash }),
+            },
         });
 
-        // 4. Create Pre-MFA Session (CHALLENGE_REQUIRED)
-        // Adaptive MFA will inspect this session and request Face/Voice.
+        // Create Pre-MFA Session with explicit 15-minute expiry
         const session = await prisma.authSession.create({
             data: {
                 userId: user.id,
@@ -196,31 +331,49 @@ export class AuthService {
                 mfaRequired: true,
                 isSuccessful: false,
                 isActive: true,
-                riskLevel: 'PENDING' // To be updated by Risk Engine
-            }
+                expiresAt: new Date(Date.now() + 15 * 60 * 1000),
+                riskLevel: 'PENDING',
+            },
         });
 
         await logEvent({
-            action: "PASSWORD_VERIFIED",
+            action: 'PASSWORD_VERIFIED',
             userId: user.id,
-            metadata: { sessionId: session.id, ip: metadata.ip }
+            metadata: { sessionId: session.id, ip: metadata.ip },
         });
 
         return {
             success: true,
             requiresMfa: true,
-            sessionId: session.id, // Client uses this for next step
+            sessionId: session.id,
             userId: user.id,
-            message: "Password valid, MFA required."
+            message: 'Password valid, MFA required.',
         };
     }
 
     // Generate Final Tokens after successful MFA/Fusion
     async finalizeSession(sessionId: string, userId: string, trustState: string) {
         const user = await prisma.user.findUnique({ where: { id: userId } });
-        if (!user) throw new AppError(404, "User not found");
+        if (!user) throw new AppError(404, 'User not found');
+        if (user.status !== 'ACTIVE') {
+            throw new AppError(403, 'Account is not active');
+        }
 
-        const tokenPayload = { id: user.id, email: user.email, role: user.role, sessionId };
+        const existingSession = await prisma.authSession.findUnique({ where: { id: sessionId } });
+        if (!existingSession || existingSession.userId !== userId || !existingSession.isActive || existingSession.revokedAt) {
+            throw new AppError(403, 'Session is invalid or revoked');
+        }
+
+        const nowSeconds = Math.floor(Date.now() / 1000);
+        const tokenPayload = {
+            id: user.id,
+            userId: user.id,
+            email: user.email,
+            role: user.role,
+            sessionId,
+            assuranceLevel: 'MULTIFACTOR' as const,
+            authTime: nowSeconds,
+        };
         const accessToken = generateToken(tokenPayload);
         const refreshToken = generateRefreshToken(tokenPayload);
         const refreshTokenHash = hashRefreshToken(refreshToken);
@@ -234,8 +387,9 @@ export class AuthService {
                 isSuccessful: true,
                 refreshTokenHash,
                 expiresAt,
-                isActive: true
-            }
+                lastAuthenticatedAt: new Date(),
+                isActive: true,
+            },
         });
 
         return { accessToken, refreshToken, user: tokenPayload };

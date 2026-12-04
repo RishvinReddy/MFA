@@ -20,7 +20,6 @@ model User {
   updatedAt    DateTime @updatedAt
 
   // Secure Registration Fields
-  mfaSecretEnc    String?
   failedAttempts  Int      @default(0)
   lockedUntil     DateTime?
   currentChallenge String?
@@ -91,10 +90,17 @@ model RefreshToken {
 }
 
 model TotpSecret {
-  id     String @id @default(uuid())
-  userId String @unique
-  secret String
-  user   User   @relation(fields: [userId], references: [id])
+  id               String @id @default(uuid())
+  userId           String @unique
+  secretCiphertext String
+  keyVersion       Int    @default(1)
+  user             User   @relation(fields: [userId], references: [id])
+}
+
+model SystemBootstrap {
+  id             String   @id @default("singleton")
+  primaryAdminId String   @unique
+  bootstrappedAt DateTime @default(now())
 }
 
 model WebAuthnCredential {
@@ -121,6 +127,8 @@ model AuthSession {
   isSuccessful     Boolean   @default(false)
   isActive         Boolean   @default(true)
   expiresAt        DateTime? @map("expires_at")
+  lastAuthenticatedAt DateTime?
+  revokedAt        DateTime?
   refreshTokenHash String?   @map("refresh_token_hash")
   previousRefreshTokenHash String? @map("previous_refresh_token_hash")
   

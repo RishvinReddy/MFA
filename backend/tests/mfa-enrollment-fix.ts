@@ -113,7 +113,8 @@ async function runMfaEnrollmentTests() {
 
     // Test 4: verifyTotpSetup with valid token succeeds, but incomplete enrollment doesn't activate user
     let totpSecretRecord = await prisma.totpSecret.findUnique({ where: { userId } });
-    const secret = totpSecretRecord!.secret;
+    const { CryptoService } = require('../src/services/crypto.service');
+    const secret = CryptoService.decryptTotpSecret(totpSecretRecord!.secretCiphertext);
     await run("4. Valid token -> /totp/verify succeeds, incomplete enrollment does not activate", async () => {
         const token = speakeasy.totp({ secret, encoding: 'base32' });
         const res = await request(app)

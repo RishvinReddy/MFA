@@ -15,7 +15,19 @@ const authService = new AuthService();
 
 export const register = async (req: Request, res: Response, next: NextFunction) => {
     try {
-        const result = await authService.register(req.body);
+        const result = await authService.register(req.body, req.ip || 'unknown');
+        res.status(201).json({ success: true, ...result });
+    } catch (err) {
+        next(err);
+    }
+};
+
+export const bootstrapAdmin = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+        const headerToken = req.headers['x-bootstrap-token'] as string | undefined;
+        const { bootstrapToken: bodyToken, ...rest } = req.body || {};
+        const providedToken = headerToken || bodyToken;
+        const result = await authService.bootstrapPrimaryAdmin(rest, providedToken, req.ip || 'unknown');
         res.status(201).json({ success: true, ...result });
     } catch (err) {
         next(err);
@@ -78,7 +90,9 @@ export const logout = async (req: Request, res: Response) => {
                 where: { id: sessionId },
                 data: {
                     status: 'TERMINATED',
-                    isActive: false
+                    isActive: false,
+                    revokedAt: new Date(),
+                    refreshTokenHash: null,
                 }
             });
         }
@@ -172,20 +186,22 @@ export const getMyAiTelemetry = async (req: Request, res: Response, next: NextFu
 
 export const getSessionStatus = async (req: Request, res: Response, next: NextFunction) => {
     try {
-        let sessionId = req.headers['x-session-id'] as string;
-        
+        let sessionId = req.headers['x-session-id'] as string | undefined;
         const authHeader = req.headers.authorization;
         let decodedToken: any = null;
+
         if (authHeader && authHeader.startsWith('Bearer ')) {
             const token = authHeader.split(' ')[1];
-            try {
-                const { verifyToken } = require('../authUtils');
-                decodedToken = verifyToken(token);
-                if (decodedToken && decodedToken.sessionId) {
-                    sessionId = decodedToken.sessionId;
+            const { verifyToken } = require('../authUtils');
+            decodedToken = verifyToken(token);
+            if (!decodedToken) {
+                return res.status(401).json({ success: false, message: "Unauthorized: Invalid or expired token" });
+            }
+            if (decodedToken.sessionId) {
+                if (sessionId && sessionId !== decodedToken.sessionId) {
+                    return res.status(403).json({ success: false, message: "Forbidden: Session mismatch" });
                 }
-            } catch (err) {
-                // Ignore token verification error; default to x-session-id if present
+                sessionId = decodedToken.sessionId;
             }
         }
 
@@ -200,7 +216,8 @@ export const getSessionStatus = async (req: Request, res: Response, next: NextFu
                 userId: true,
                 status: true,
                 isActive: true,
-                expiresAt: true
+                expiresAt: true,
+                revokedAt: true,
             }
         });
 
@@ -208,7 +225,7 @@ export const getSessionStatus = async (req: Request, res: Response, next: NextFu
             return res.status(404).json({ success: false, message: "Session not found" });
         }
 
-        if (session.expiresAt && new Date() > session.expiresAt) {
+        if (session.revokedAt || !session.isActive || session.status === 'TERMINATED' || (session.expiresAt && new Date() > session.expiresAt)) {
             return res.json({
                 success: true,
                 status: "TERMINATED",
@@ -216,9 +233,10 @@ export const getSessionStatus = async (req: Request, res: Response, next: NextFu
             });
         }
 
-        if (session.status === 'ACTIVE' && decodedToken) {
-            if (session.userId !== decodedToken.id) {
-                return res.status(403).json({ success: false, message: "Forbidden: Session identity mismatch" });
+        const isIntermediateChallenge = ['CHALLENGE_REQUIRED', 'FACE_VERIFIED', 'VOICE_VERIFIED'].includes(session.status);
+        if (!isIntermediateChallenge) {
+            if (!decodedToken || session.userId !== decodedToken.id) {
+                return res.status(401).json({ success: false, message: "Unauthorized: Valid Bearer token required for active session status" });
             }
         }
 

@@ -12,7 +12,6 @@ export const AccountSetupForm: React.FC<AccountSetupFormProps> = ({ onSuccess, o
     const [email, setEmail] = useState('');
     const [password, setPassword] = useState('');
     const [confirmPassword, setConfirmPassword] = useState('');
-    const [role, setRole] = useState('USER');
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
 
@@ -34,8 +33,7 @@ export const AccountSetupForm: React.FC<AccountSetupFormProps> = ({ onSuccess, o
                 body: JSON.stringify({
                     email,
                     password,
-                    fullName,
-                    role
+                    fullName
                 })
             });
 

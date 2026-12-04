@@ -1,6 +1,6 @@
 import { AuthService } from '../src/services/auth.service';
 import prisma from '../src/prisma';
-import { decrypt } from '../src/utils/kms';
+import { CryptoService } from '../src/services/crypto.service';
 
 const authService = new AuthService();
 
@@ -25,18 +25,18 @@ async function testRegistration() {
         console.log(`QR Code Length: ${result.qrCode.length}`);
 
         // Verify Database State
-        const user = await prisma.user.findUnique({ where: { id: result.userId } });
+        const user = await prisma.user.findUnique({ where: { id: result.userId }, include: { totpSecret: true } });
 
         if (!user) throw new Error("User not found in DB");
-        if (!user.mfaSecretEnc) throw new Error("MFA Secret Encrypted is missing");
+        if (!user.totpSecret?.secretCiphertext) throw new Error("Encrypted TOTP Secret is missing");
         if (!user.passwordHash) throw new Error("Password Hash is missing");
         if (user.passwordHash === testPassword) throw new Error("Password stored in plaintext!");
 
         console.log("✅ Database Verification Passed");
-        console.log(`Stored Encrypted Secret: ${user.mfaSecretEnc.substring(0, 20)}...`);
+        console.log(`Stored Encrypted Secret Prefix: ${user.totpSecret.secretCiphertext.substring(0, 12)}...`);
 
         // Test Decryption (Internal sanity check)
-        const decrypted = decrypt(user.mfaSecretEnc);
+        const decrypted = CryptoService.decryptTotpSecret(user.totpSecret.secretCiphertext);
         if (decrypted.length !== 32) { // Base32 length for 20 bytes secret
             console.warn("⚠️ Decrypted secret length unexpected: " + decrypted.length);
         } else {

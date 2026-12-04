@@ -1,12 +1,12 @@
 import express from 'express';
-import { requireActiveSession, authorize, requirePrivilegedAction } from '../middleware';
+import { requireActiveSession, requireAdministrator, requirePrivilegedAction } from '../middleware';
 import { getOverview, getStats, getUsers, createUser, getSessions, revokeSession, getAuditLogs, disableUser, enableUser, forceLogout, resetMfa, getSystemHealth, getAiTelemetry } from '../controllers/admin.controller';
 
 const router = express.Router();
 
 // Apply Auth & Admin check to all routes in this router
 router.use(requireActiveSession);
-router.use(authorize(['ADMIN', 'PRIMARY_ADMIN']));
+router.use(requireAdministrator);
 
 router.get('/overview', getOverview);
 router.post('/users', requirePrivilegedAction, createUser);

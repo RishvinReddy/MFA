@@ -187,7 +187,7 @@ export const FaceEnrollmentCeremony: React.FC<FaceEnrollmentCeremonyProps> = ({
     const [livenessUiPhase, setLivenessUiPhase] = useState<'EXPECT_CENTER' | 'MOVEMENT_DETECTED' | 'TARGET_ACHIEVED'>('EXPECT_CENTER');
 
     // Latest valid analyzed frame ready for atomic capture
-    const latestValidCaptureRef = useRef<{ blob: Blob; embedding: number[]; quality: number } | null>(null);
+    const latestValidCaptureRef = useRef<{ blob: Blob; embedding?: number[]; quality: number } | null>(null);
 
     // Session state
     const sessionRef = useRef<FaceEnrollmentSession>({
@@ -590,10 +590,9 @@ export const FaceEnrollmentCeremony: React.FC<FaceEnrollmentCeremonyProps> = ({
                 });
                 setCoachingText(poseMsg);
 
-                if (poseOk && analysis.embedding) {
+                if (poseOk) {
                     latestValidCaptureRef.current = {
                         blob,
-                        embedding: analysis.embedding,
                         quality: qm.blurScore
                     };
                 } else {
@@ -645,11 +644,11 @@ export const FaceEnrollmentCeremony: React.FC<FaceEnrollmentCeremonyProps> = ({
                     canvas.toBlob((b) => resolve(b || new Blob([], { type: "image/jpeg" })), "image/jpeg", 0.95);
                 });
                 
-                let embedding: number[] | undefined;
+                let featureOk = false;
                 let quality = 80.0;
                 try {
                     const feat = await faceVerificationService.extractFeatures(blob);
-                    embedding = feat.embedding;
+                    featureOk = feat.embeddingExtracted;
                     quality = feat.qualityMetrics?.blurScore || 80.0;
                 } catch (err: any) {
                     // FAIL-CLOSED: A fake/synthetic embedding would allow any face to enroll.
@@ -673,15 +672,13 @@ export const FaceEnrollmentCeremony: React.FC<FaceEnrollmentCeremonyProps> = ({
                     return;
                 }
 
-                if (!embedding || embedding.length === 0) {
+                if (!featureOk) {
                     setState('POSITIONING');
                     setValidationFeedback('Empty feature vector returned — please retry this pose.');
                     return;
                 }
 
-                if (embedding) {
-                    sample = { blob, embedding, quality };
-                }
+                sample = { blob, quality };
             }
 
             if (!sample) {

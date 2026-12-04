@@ -4,7 +4,6 @@ import {
     RefreshCw, Lock, Shield, AudioWaveform
 } from 'lucide-react';
 import { voiceVerificationService } from '../services/voiceVerificationService';
-import { biometricVault } from '../services/biometricVault';
 
 interface VoiceEnrollmentCeremonyProps {
     profileId: string;

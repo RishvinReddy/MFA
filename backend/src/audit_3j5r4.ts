@@ -45,7 +45,6 @@ async function createTestSession(status: string, trustState: string) {
             email: `race_test_${Date.now()}_${Math.random()}@test.com`,
             passwordHash: 'hash',
             role: 'USER',
-            mfaSecretEnc: 'secret',
             biometricProfile: { create: { faceTemplate: 'yes', voiceTemplate: 'yes' } }
         }
     });

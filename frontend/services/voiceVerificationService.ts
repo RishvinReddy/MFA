@@ -16,11 +16,10 @@
  * ─────────────────────────────────────────────────────────────────────────────
  */
 
-import { biometricVault } from './biometricVault';
 import { api } from './api';
 
-const BIOMETRIC_ENGINE_URL = (import.meta as any).env?.VITE_BIOMETRIC_ENGINE_URL || 'http://127.0.0.1:5000';
-const MODEL_VERSION        = 'MFCC-128-cosine-v1';
+const BACKEND_BASE_URL = (import.meta as any).env?.VITE_API_BASE_URL || 'http://localhost:8080';
+const MODEL_VERSION    = 'MFCC-128-cosine-v1';
 
 // Challenge phrases — randomised each session, never the same phrase twice in a row.
 export const VOICE_CHALLENGE_PHRASES = [
@@ -367,18 +366,22 @@ export const voiceVerificationService = {
     },
 
     /**
-     * Revokes the voice reference for a profile (e.g. to force re-enrollment).
+     * Revokes the biometric references via the authenticated backend API.
      */
-    async revokeEnrollment(profileId: string): Promise<boolean> {
+    async revokeEnrollment(_profileId: string): Promise<boolean> {
         try {
-            const res = await fetch(
-                `${BIOMETRIC_ENGINE_URL}/voice-reference/${encodeURIComponent(profileId)}`,
-                { method: 'DELETE' }
-            );
-            biometricVault.revokeTemplate(profileId, 'VOICE');
+            const token = sessionStorage.getItem('accessToken');
+            const sessionId = sessionStorage.getItem('sessionId');
+            const headers: Record<string, string> = {};
+            if (token) headers['Authorization'] = `Bearer ${token}`;
+            if (sessionId) headers['x-session-id'] = sessionId;
+
+            const res = await fetch(`${BACKEND_BASE_URL}/api/biometric/revoke`, {
+                method: 'POST',
+                headers
+            });
             return res.ok;
         } catch {
-            biometricVault.revokeTemplate(profileId, 'VOICE');
             return false;
         }
     }

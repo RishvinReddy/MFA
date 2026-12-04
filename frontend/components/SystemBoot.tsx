@@ -112,6 +112,19 @@ const SystemBoot: React.FC<SystemBootProps> = ({ onComplete }) => {
     const runDiagnostics = async () => {
       setScanProgress(20);
       try {
+        const token = sessionStorage.getItem('accessToken');
+        if (!token) {
+          // Pre-authentication boot check verifies backend reachability without querying admin-only host telemetry
+          const healthRes = await fetch('http://localhost:8080/health');
+          if (!healthRes.ok) {
+            throw new Error(`Backend health check failed (${healthRes.status})`);
+          }
+          if (isMounted) {
+            setScanProgress(100);
+            onComplete();
+          }
+          return;
+        }
         const result = await api.native.getSystemDiagnostics();
         if (isMounted) {
           setScanProgress(50);

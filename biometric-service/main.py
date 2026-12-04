@@ -5,6 +5,7 @@ from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 import numpy as np
 import os
+import secrets
 import cv2
 import json
 import tempfile
@@ -122,19 +123,26 @@ def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
 
 app = FastAPI(title="BioShield Biometric Engine", version="1.2.0")
 
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.environ.get("ALLOWED_ORIGINS", "http://localhost:8080,http://127.0.0.1:8080").split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["x-biometric-api-key", "x-request-id", "content-type"],
 )
 
-API_KEY = os.environ.get("BIOMETRIC_API_KEY", "dev_api_key_override_me")
+API_KEY = os.environ.get("BIOMETRIC_API_KEY")
 
 def verify_api_key(x_biometric_api_key: str = Header(None)):
-    print(f"DEBUG: expected API_KEY='{API_KEY}', received='{x_biometric_api_key}'")
-    if not x_biometric_api_key or x_biometric_api_key != API_KEY:
+    if not API_KEY:
+        raise HTTPException(status_code=503, detail="Biometric service API key is not configured")
+    if not x_biometric_api_key or not secrets.compare_digest(x_biometric_api_key, API_KEY):
         raise HTTPException(status_code=403, detail="Forbidden: Invalid Biometric API Key")
     return x_biometric_api_key
 
@@ -149,12 +157,21 @@ def health_check():
 
 @app.get("/health")
 def health_check_endpoint():
+    face_ready = bool(face_processor and face_processor.is_available)
+    voice_ready = voice_classifier is not None
+    vad_ready = vad_model is not None
+    asr_ready = whisper_pipe is not None
+    api_auth_configured = bool(API_KEY)
+    overall_ready = face_ready and voice_ready and vad_ready and api_auth_configured
     return {
-        "status": "ready" if (face_processor and face_processor.is_available) else "error",
+        "status": "ready" if overall_ready else ("degraded" if face_ready else "unavailable"),
         "service": "bioshield-biometric-engine",
-        "faceDetector": "ready" if (face_processor and face_processor.is_available) else "unavailable",
-        "faceEmbeddingModel": "ready" if (face_processor and face_processor.is_available) else "unavailable",
-        "voiceModel": "ready"
+        "faceDetector": "ready" if face_ready else "unavailable",
+        "faceEmbeddingModel": "ready" if face_ready else "unavailable",
+        "voiceModel": "ready" if voice_ready else "unavailable",
+        "speechRecognition": "ready" if asr_ready else "unavailable",
+        "voiceActivityDetection": "ready" if vad_ready else "unavailable",
+        "internalApiAuth": "configured" if api_auth_configured else "missing",
     }
 
 # ── Face endpoints ─────────────────────────────────────────────────────────────

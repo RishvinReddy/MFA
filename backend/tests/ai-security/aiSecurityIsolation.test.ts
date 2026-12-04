@@ -22,12 +22,12 @@ describe('Phase 3H.7 & 3H.11: Session and User Isolation', () => {
         });
 
         sessionA = await prisma.authSession.create({
-            data: { userId: userA.id, ipAddress: "127.0.0.1", device: "A", status: "ACTIVE", isActive: true, isSuccessful: true }
+            data: { userId: userA.id, ipAddress: "127.0.0.1", device: "A", status: "ACTIVE", isActive: true, isSuccessful: true, expiresAt: new Date(Date.now() + 3600000) }
         });
         tokenA = generateToken({ id: userA.id, email: userA.email, role: userA.role, sessionId: sessionA.id } as any);
 
         sessionB = await prisma.authSession.create({
-            data: { userId: userB.id, ipAddress: "127.0.0.1", device: "B", status: "ACTIVE", isActive: true, isSuccessful: true }
+            data: { userId: userB.id, ipAddress: "127.0.0.1", device: "B", status: "ACTIVE", isActive: true, isSuccessful: true, expiresAt: new Date(Date.now() + 3600000) }
         });
         tokenB = generateToken({ id: userB.id, email: userB.email, role: userB.role, sessionId: sessionB.id } as any);
 

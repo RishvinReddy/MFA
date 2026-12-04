@@ -79,7 +79,7 @@ async function runPhase1Tests() {
         // Retrieve TOTP secret from DB
         const totpRecord = await prisma.totpSecret.findUnique({ where: { userId } });
         assert.ok(totpRecord);
-        totpSecret = totpRecord.secret;
+        totpSecret = CryptoService.decryptTotpSecret(totpRecord.secretCiphertext);
 
         // Assert EnrollmentState has passwordEnrolled = true
         const enrollmentState = await prisma.enrollmentState.findUnique({ where: { userId } });

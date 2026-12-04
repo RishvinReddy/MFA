@@ -491,16 +491,31 @@ export const api = {
             if (this.isNativeHost() && (window as any).bioShieldNative?.getSystemDiagnostics) {
                 return await (window as any).bioShieldNative.getSystemDiagnostics();
             }
-            const res = await fetch(`${BASE_URL}/api/system-boot`);
-            const data = await res.json();
-            return data;
+            const token = sessionStorage.getItem('accessToken');
+            const sessionId = sessionStorage.getItem('sessionId');
+            const headers: Record<string, string> = {};
+            if (token) headers['Authorization'] = `Bearer ${token}`;
+            if (sessionId) headers['x-session-id'] = sessionId;
+            const res = await fetch(`${BASE_URL}/api/system-boot`, { headers });
+            if (!res.ok) {
+                throw new Error(`System diagnostics unavailable (HTTP ${res.status})`);
+            }
+            return await res.json();
         },
 
         async getSystemPersistence(): Promise<any> {
             if (this.isNativeHost() && (window as any).bioShieldNative?.getSystemPersistence) {
                 return await (window as any).bioShieldNative.getSystemPersistence();
             }
-            const res = await fetch(`${BASE_URL}/api/system-persistence`);
+            const token = sessionStorage.getItem('accessToken');
+            const sessionId = sessionStorage.getItem('sessionId');
+            const headers: Record<string, string> = {};
+            if (token) headers['Authorization'] = `Bearer ${token}`;
+            if (sessionId) headers['x-session-id'] = sessionId;
+            const res = await fetch(`${BASE_URL}/api/system-persistence`, { headers });
+            if (!res.ok) {
+                return [];
+            }
             const data = await res.json();
             return data.findings || [];
         },

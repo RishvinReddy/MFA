@@ -51,7 +51,22 @@ function readRegistry(): LocalProfileRegistry | null {
     try {
         const raw = localStorage.getItem(REGISTRY_KEY);
         if (!raw) return null;
-        return JSON.parse(raw) as LocalProfileRegistry;
+        const parsed = JSON.parse(raw) as LocalProfileRegistry;
+        if (Array.isArray(parsed?.profiles)) {
+            let scrubbed = false;
+            parsed.profiles = parsed.profiles.map((p: any) => {
+                if ('_devPin' in p || 'pin' in p) {
+                    const { _devPin, pin, ...rest } = p;
+                    scrubbed = true;
+                    return rest;
+                }
+                return p;
+            });
+            if (scrubbed) {
+                writeRegistry(parsed);
+            }
+        }
+        return parsed;
     } catch {
         return null;
     }
@@ -111,10 +126,8 @@ function migrateLegacyProfile(): void {
                 voice:       true,
                 fingerprint: false,
                 cognitive:   false,
-                pin:         !!legacy.pin,
+                pin:         false,
             },
-            // TODO(production): remove _devPin — replace with native secure credential call
-            _devPin: legacy.pin,
         };
 
         writeRegistry({
@@ -227,10 +240,8 @@ export const localProfileService = {
                 voice:       data.enrollment?.voice ?? false,
                 fingerprint: data.enrollment?.fingerprint ?? false,
                 cognitive:   data.enrollment?.cognitive ?? false,
-                pin:         data.enrollment?.pin ?? !!data.pin,
+                pin:         false,
             },
-            // TODO(production): remove _devPin — replace with native secure credential call
-            _devPin: data.pin,
         };
 
         reg.profiles.push(profile);
@@ -272,14 +283,10 @@ export const localProfileService = {
     },
 
     /**
-     * Validates a PIN for a given profile.
-     * TODO(production): remove this — replace with native secure credential call.
+     * Local plaintext PIN validation is disabled in web builds without native secure storage.
      */
-    validatePin(id: string, pin: string): boolean {
-        const profile = this.getProfile(id);
-        if (!profile) return false;
-        // TODO(production): remove _devPin check — replace with native secure credential call
-        return profile._devPin === pin;
+    validatePin(_id: string, _pin: string): boolean {
+        return false;
     },
 
     /**
@@ -312,19 +319,10 @@ export const localProfileService = {
     },
 
     /**
-     * Updates the local PIN for a profile.
+     * Local plaintext PIN updates are disabled in web builds without native secure storage.
      */
-    updatePin(id: string, newPin: string): boolean {
-        const reg = readRegistry();
-        if (!reg) return false;
-        const idx = reg.profiles.findIndex(p => p.id === id);
-        if (idx === -1) return false;
-
-        reg.profiles[idx]._devPin = newPin;
-        reg.profiles[idx].enrollment.pin = true;
-        reg.profiles[idx].updatedAt = Date.now();
-        writeRegistry(reg);
-        return true;
+    updatePin(_id: string, _newPin: string): boolean {
+        return false;
     },
 
     /**

@@ -20,7 +20,9 @@ dotenv.config();
 const requiredConfig = [
     'DATABASE_URL',
     'JWT_SECRET',
+    'REFRESH_SECRET',
     'MASTER_KEY_HEX',
+    'BIOMETRIC_KEY',
     'BIOMETRIC_SERVICE_URL',
     'BIOMETRIC_API_KEY'
 ];
@@ -34,7 +36,7 @@ for (const key of requiredConfig) {
 
 // 1. Hardened Boot Check
 try {
-    CryptoService.validateBiometricKey();
+    CryptoService.validateCryptoConfig();
 } catch (error: any) {
     logger.error(error.message);
     process.exit(1);

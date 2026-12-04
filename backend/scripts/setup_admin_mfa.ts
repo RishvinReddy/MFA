@@ -4,7 +4,7 @@ dotenv.config({ path: path.join(__dirname, '../.env') });
 
 import { PrismaClient } from '@prisma/client';
 import speakeasy from 'speakeasy';
-import { encrypt } from '../src/utils/kms';
+import { CryptoService } from '../src/services/crypto.service';
 
 const prisma = new PrismaClient();
 
@@ -16,11 +16,12 @@ async function main() {
     }
 
     const secret = speakeasy.generateSecret({ name: `BioShield (${admin.email})` });
-    const encryptedSecret = encrypt(secret.base32);
+    const encryptedSecret = CryptoService.encryptTotpSecret(secret.base32, 1);
 
-    await prisma.user.update({
-        where: { id: admin.id },
-        data: { mfaSecretEnc: encryptedSecret }
+    await prisma.totpSecret.upsert({
+        where: { userId: admin.id },
+        update: { secretCiphertext: encryptedSecret, keyVersion: 1 },
+        create: { userId: admin.id, secretCiphertext: encryptedSecret, keyVersion: 1 }
     });
 
     console.log("=========================================");
