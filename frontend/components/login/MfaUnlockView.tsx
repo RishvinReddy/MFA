@@ -5,7 +5,7 @@ import { api } from '../../services/api';
 interface MfaUnlockViewProps {
     userId: string;
     sessionId: string;
-    onSuccess: (accessToken: string, refreshToken: string, user: any) => void;
+    onSuccess: (accessToken: string, refreshToken: string | undefined, user: any) => void;
     onBack: () => void;
 }
 

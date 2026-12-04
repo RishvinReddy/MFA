@@ -7,6 +7,16 @@ import { logger } from '../utils/logger';
 import { ChallengeService } from '../services/challenge.service';
 import { BiometricService } from '../services/biometric.service';
 import { CryptoService } from '../services/crypto.service';
+import { RefreshTokenService } from '../services/refreshToken.service';
+import { logEvent } from '../services/audit.service';
+import {
+    clearRefreshAuthCookies,
+    extractClientMetadata,
+    parseCookies,
+    REFRESH_COOKIE_NAME,
+    sendSessionTokens,
+    verifyCsrfDoubleSubmit,
+} from '../utils/clientContext';
 import { cosineSimilarity } from './biometric.controller';
 import { NormalizedEvidence } from '../types/evidence';
 import fs from 'fs';
@@ -39,9 +49,14 @@ export const login = async (req: Request, res: Response, next: NextFunction) => 
         const parsed = loginSchema.parse(req.body);
         const { email, password, behavioralMetrics, deviceFingerprint } = parsed;
 
+        const clientMeta = extractClientMetadata(req);
         const metadata = {
-            ip: req.ip,
-            device: deviceFingerprint,
+            ip: clientMeta.ipAddress,
+            device: deviceFingerprint || clientMeta.deviceName,
+            userAgent: clientMeta.userAgent,
+            clientType: clientMeta.clientType,
+            deviceId: clientMeta.deviceId,
+            deviceName: clientMeta.deviceName,
             typingSpeed: behavioralMetrics?.typingSpeed,
             mouseVariance: behavioralMetrics?.mouseVariance
         };
@@ -73,29 +88,53 @@ export const login = async (req: Request, res: Response, next: NextFunction) => 
 
 export const refreshToken = async (req: Request, res: Response, next: NextFunction) => {
     try {
-        const { refreshToken } = req.body;
-        if (!refreshToken) throw new AppError(400, 'Refresh token required');
+        const meta = extractClientMetadata(req);
+        const cookies = parseCookies(req);
+        const cookieToken = cookies[REFRESH_COOKIE_NAME];
 
-        res.status(501).json({ success: false, message: "Refresh token rotation not fully implemented in prototype yet." });
+        let rawToken: string | undefined;
+
+        if (meta.clientType === 'WEB') {
+            if (!cookieToken) {
+                throw new AppError(401, 'Unauthorized: Refresh cookie missing');
+            }
+            if (!verifyCsrfDoubleSubmit(req)) {
+                throw new AppError(403, 'Forbidden: Missing or invalid CSRF token');
+            }
+            rawToken = cookieToken;
+        } else {
+            rawToken = req.body?.refreshToken || cookieToken;
+            if (!rawToken) {
+                throw new AppError(400, 'Refresh token required');
+            }
+            if (cookieToken && rawToken === cookieToken && !verifyCsrfDoubleSubmit(req)) {
+                throw new AppError(403, 'Forbidden: Missing or invalid CSRF token');
+            }
+        }
+
+        const rotated = await RefreshTokenService.rotateRefreshToken(rawToken, meta, true);
+        return sendSessionTokens(res, rotated);
     } catch (err) {
+        if (err instanceof AppError && err.statusCode === 401) {
+            clearRefreshAuthCookies(res);
+        }
         next(err);
     }
 };
 
 export const logout = async (req: Request, res: Response) => {
     try {
-        const sessionId = (req as any).user?.sessionId;
+        const sessionId = req.user?.sessionId;
         if (sessionId) {
-            await prisma.authSession.update({
-                where: { id: sessionId },
-                data: {
-                    status: 'TERMINATED',
-                    isActive: false,
-                    revokedAt: new Date(),
-                    refreshTokenHash: null,
-                }
+            await RefreshTokenService.revokeSession(sessionId, 'USER_LOGOUT');
+            await logEvent({
+                action: 'USER_LOGOUT',
+                userId: req.user?.id,
+                metadata: { sessionId },
+                ipAddress: req.ip || 'unknown',
             });
         }
+        clearRefreshAuthCookies(res);
         res.json({ success: true, message: 'Logged out successfully' });
     } catch (err: any) {
         logger.error("Logout Error:", err);
@@ -103,9 +142,277 @@ export const logout = async (req: Request, res: Response) => {
     }
 };
 
-export const me = async (req: Request, res: Response) => {
-    // req.user comes from middleware which verifies token.
-    res.json({ user: (req as any).user });
+export const logoutAll = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+        const userId = req.user?.id;
+        if (!userId) throw new AppError(401, 'Unauthorized');
+
+        const revokedCount = await RefreshTokenService.revokeAllUserSessions(userId, undefined, 'USER_LOGOUT_ALL');
+        clearRefreshAuthCookies(res);
+
+        await logEvent({
+            action: 'USER_LOGOUT_ALL',
+            userId,
+            metadata: { revokedSessions: revokedCount, initiatedBySessionId: req.user?.sessionId },
+            ipAddress: req.ip || 'unknown',
+        });
+
+        res.json({
+            success: true,
+            revokedSessions: revokedCount,
+            message: 'All active sessions and refresh tokens have been revoked',
+        });
+    } catch (err) {
+        next(err);
+    }
+};
+
+export const listSessions = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+        const userId = req.user?.id;
+        if (!userId) throw new AppError(401, 'Unauthorized');
+
+        const sessions = await prisma.authSession.findMany({
+            where: { userId },
+            orderBy: { createdAt: 'desc' },
+            take: 50,
+            select: {
+                id: true,
+                status: true,
+                isActive: true,
+                clientType: true,
+                device: true,
+                deviceId: true,
+                deviceName: true,
+                ipAddress: true,
+                userAgent: true,
+                authMethod: true,
+                trustState: true,
+                lastAuthenticatedAt: true,
+                lastActivityAt: true,
+                expiresAt: true,
+                revokedAt: true,
+                revokedReason: true,
+                createdAt: true,
+            },
+        });
+
+        res.json({
+            success: true,
+            currentSessionId: req.user?.sessionId,
+            sessions: sessions.map((s) => ({
+                ...s,
+                isCurrent: s.id === req.user?.sessionId,
+            })),
+        });
+    } catch (err) {
+        next(err);
+    }
+};
+
+export const revokeMySession = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+        const userId = req.user?.id;
+        const { sessionId } = req.params;
+        if (!userId) throw new AppError(401, 'Unauthorized');
+        if (!sessionId) throw new AppError(400, 'Session ID required');
+
+        const target = await prisma.authSession.findFirst({
+            where: { id: sessionId, userId },
+            select: { id: true, status: true },
+        });
+        if (!target) {
+            throw new AppError(404, 'Session not found');
+        }
+
+        await RefreshTokenService.revokeSession(target.id, 'USER_REVOKED_SESSION');
+        if (target.id === req.user?.sessionId) {
+            clearRefreshAuthCookies(res);
+        }
+
+        await logEvent({
+            action: 'USER_REVOKED_SESSION',
+            userId,
+            metadata: { targetSessionId: target.id, currentSessionId: req.user?.sessionId },
+            ipAddress: req.ip || 'unknown',
+        });
+
+        res.json({ success: true, revokedSessionId: target.id, message: 'Session revoked' });
+    } catch (err) {
+        next(err);
+    }
+};
+
+export const revokeOtherSessions = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+        const userId = req.user?.id;
+        const currentSessionId = req.user?.sessionId;
+        if (!userId || !currentSessionId) throw new AppError(401, 'Unauthorized');
+
+        const revokedCount = await RefreshTokenService.revokeAllUserSessions(
+            userId,
+            currentSessionId,
+            'USER_REVOKED_OTHER_SESSIONS'
+        );
+
+        await logEvent({
+            action: 'USER_REVOKED_OTHER_SESSIONS',
+            userId,
+            metadata: { currentSessionId, revokedSessions: revokedCount },
+            ipAddress: req.ip || 'unknown',
+        });
+
+        res.json({
+            success: true,
+            revokedSessions: revokedCount,
+            message: 'All other active sessions have been revoked',
+        });
+    } catch (err) {
+        next(err);
+    }
+};
+
+export const listMyDevices = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+        const userId = req.user?.id;
+        if (!userId) throw new AppError(401, 'Unauthorized');
+        const includeRevoked = req.query.includeRevoked === 'true';
+
+        const [devices, passkeys] = await Promise.all([
+            prisma.trustedDevice.findMany({
+                where: includeRevoked ? { userId } : { userId, revokedAt: null },
+                orderBy: { lastSeenAt: 'desc' },
+                select: {
+                    id: true,
+                    deviceName: true,
+                    clientType: true,
+                    userAgent: true,
+                    lastIp: true,
+                    trustedAt: true,
+                    lastSeenAt: true,
+                    revokedAt: true,
+                },
+            }),
+            prisma.webAuthnCredential.findMany({
+                where: includeRevoked ? { userId } : { userId, revokedAt: null },
+                orderBy: { createdAt: 'desc' },
+                select: {
+                    id: true,
+                    deviceName: true,
+                    credentialDeviceType: true,
+                    backedUp: true,
+                    lastUsedAt: true,
+                    revokedAt: true,
+                    createdAt: true,
+                },
+            }),
+        ]);
+
+        res.json({ success: true, devices, passkeys });
+    } catch (err) {
+        next(err);
+    }
+};
+
+export const revokeMyDevice = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+        const userId = req.user?.id;
+        const { deviceId } = req.params;
+        if (!userId) throw new AppError(401, 'Unauthorized');
+
+        const device = await prisma.trustedDevice.findFirst({
+            where: { id: deviceId, userId },
+        });
+        if (!device) {
+            throw new AppError(404, 'Device not found');
+        }
+
+        const now = new Date();
+        await prisma.$transaction(async (tx) => {
+            await tx.trustedDevice.update({
+                where: { id: device.id },
+                data: { revokedAt: now },
+            });
+
+            const matchingSessions = await tx.authSession.findMany({
+                where: {
+                    userId,
+                    revokedAt: null,
+                    clientType: device.clientType,
+                    OR: [
+                        { deviceName: device.deviceName },
+                        { userAgent: device.userAgent || undefined },
+                    ],
+                },
+                select: { id: true },
+            });
+
+            const sessionIds = matchingSessions.map((s) => s.id);
+            if (sessionIds.length > 0) {
+                await tx.authSession.updateMany({
+                    where: { id: { in: sessionIds } },
+                    data: {
+                        status: 'TERMINATED',
+                        isActive: false,
+                        revokedAt: now,
+                        revokedReason: 'TRUSTED_DEVICE_REVOKED',
+                        refreshTokenHash: null,
+                    },
+                });
+                await tx.refreshToken.updateMany({
+                    where: { sessionId: { in: sessionIds }, revokedAt: null },
+                    data: { revokedAt: now, revokeReason: 'TRUSTED_DEVICE_REVOKED' },
+                });
+            }
+        });
+
+        await logEvent({
+            action: 'TRUSTED_DEVICE_REVOKED',
+            userId,
+            metadata: { deviceId: device.id, deviceName: device.deviceName, clientType: device.clientType },
+            ipAddress: req.ip || 'unknown',
+        });
+
+        res.json({ success: true, message: 'Device and associated sessions revoked' });
+    } catch (err) {
+        next(err);
+    }
+};
+
+export const me = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+        const userId = req.user?.id;
+        if (!userId) throw new AppError(401, 'Unauthorized');
+
+        const user = await prisma.user.findUnique({
+            where: { id: userId },
+            select: {
+                id: true,
+                email: true,
+                fullName: true,
+                role: true,
+                status: true,
+                emailVerified: true,
+                mfaEnabled: true,
+                createdAt: true,
+            },
+        });
+        if (!user) throw new AppError(404, 'User not found');
+
+        res.json({
+            success: true,
+            user: {
+                ...user,
+                sessionId: req.user?.sessionId,
+                authenticationAssuranceLevel: req.user?.authenticationAssuranceLevel,
+                authenticationTimestamp: req.user?.authenticationTimestamp,
+                clientType: req.authSession?.clientType || 'WEB',
+                authMethod: req.authSession?.authMethod || null,
+            },
+        });
+    } catch (err) {
+        next(err);
+    }
 };
 
 export const getMyAuditLogs = async (req: Request, res: Response, next: NextFunction) => {

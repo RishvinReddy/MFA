@@ -41,6 +41,10 @@ model User {
   enrollmentTokens EnrollmentToken[]
   enrollmentState  EnrollmentState?
   livenessChallenges LivenessChallenge[]
+  recoveryCodes      RecoveryCode[]
+  webauthnChallenges WebAuthnChallenge[]
+  emailOtpChallenges EmailOtpChallenge[]
+  trustedDevices     TrustedDevice[]
 }
 
 model EnrollmentToken {
@@ -80,21 +84,45 @@ model BehavioralProfile {
 }
 
 model RefreshToken {
-  id        String   @id @default(uuid())
-  token     String   @unique
-  userId    String
-  expiresAt DateTime
-  createdAt DateTime @default(now())
+  id           String   @id @default(uuid())
+  tokenHash    String   @unique
+  userId       String
+  sessionId    String
+  familyId     String
+  parentId     String?
+  replacedById String?
+  clientType   String   @default("WEB")
+  deviceId     String?
+  deviceName   String?
+  ipAddress    String?
+  userAgent    String?
+  expiresAt    DateTime
+  usedAt       DateTime?
+  revokedAt    DateTime?
+  revokeReason String?
+  createdAt    DateTime @default(now())
 
-  user User @relation(fields: [userId], references: [id])
+  user    User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  session AuthSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([sessionId])
+  @@index([familyId])
+  @@index([expiresAt])
 }
 
 model TotpSecret {
-  id               String @id @default(uuid())
-  userId           String @unique
+  id               String    @id @default(uuid())
+  userId           String    @unique
   secretCiphertext String
-  keyVersion       Int    @default(1)
-  user             User   @relation(fields: [userId], references: [id])
+  keyVersion       Int       @default(1)
+  enabled          Boolean   @default(true)
+  verifiedAt       DateTime?
+  lastUsedStep     Int?
+  rotatedAt        DateTime?
+  revokedAt        DateTime?
+  updatedAt        DateTime  @default(now()) @updatedAt
+  user             User      @relation(fields: [userId], references: [id])
 }
 
 model SystemBootstrap {
@@ -104,13 +132,42 @@ model SystemBootstrap {
 }
 
 model WebAuthnCredential {
-  id           String @id @default(uuid())
-  userId       String
-  credentialId String @unique
-  publicKey    String
-  counter      Int
-  transports   String?
-  user         User   @relation(fields: [userId], references: [id])
+  id                   String    @id @default(uuid())
+  userId               String
+  credentialId         String    @unique
+  publicKey            String
+  counter              Int
+  transports           String?
+  deviceName           String?
+  credentialDeviceType String?
+  backedUp             Boolean   @default(false)
+  aaguid               String?
+  lastUsedAt           DateTime?
+  revokedAt            DateTime?
+  createdAt            DateTime  @default(now())
+  user                 User      @relation(fields: [userId], references: [id])
+
+  @@index([userId])
+}
+
+model WebAuthnChallenge {
+  id           String    @id @default(uuid())
+  challenge    String    @unique
+  ceremonyType String
+  userId       String?
+  sessionId    String?
+  origin       String?
+  rpId         String?
+  expiresAt    DateTime
+  consumedAt   DateTime?
+  createdAt    DateTime  @default(now())
+
+  user    User?        @relation(fields: [userId], references: [id])
+  session AuthSession? @relation(fields: [sessionId], references: [id])
+
+  @@index([userId, ceremonyType])
+  @@index([sessionId])
+  @@index([expiresAt])
 }
 
 model AuthSession {
@@ -133,17 +190,27 @@ model AuthSession {
   previousRefreshTokenHash String? @map("previous_refresh_token_hash")
   
   // New Session Fields
-  userAgent        String?
+  userAgent          String?
+  authMethod         String?
+  clientType         String    @default("WEB")
+  deviceId           String?
+  deviceName         String?
+  lastActivityAt     DateTime?
+  idleTimeoutSeconds Int       @default(1800)
+  revokedReason      String?
   
-  createdAt        DateTime  @default(now())
-  updatedAt        DateTime  @updatedAt
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
   
   // New Biometric Monitoring Fields
-  biometricScore   Float?
-  biometricType    String?
+  biometricScore     Float?
+  biometricType      String?
 
-  user User @relation(fields: [userId], references: [id])
+  user               User      @relation(fields: [userId], references: [id])
   livenessChallenges LivenessChallenge[]
+  refreshTokens      RefreshToken[]
+  webauthnChallenges WebAuthnChallenge[]
+  emailOtpChallenges EmailOtpChallenge[]
 
   @@index([userId])
   @@index([refreshTokenHash])
@@ -253,5 +320,67 @@ model LivenessChallenge {
 
   @@index([sessionId])
   @@index([nonce])
+}
+
+model EmailOtpChallenge {
+  id             String    @id @default(uuid())
+  purpose        String
+  recipientEmail String
+  recipientHash  String
+  userId         String?
+  sessionId      String?
+  codeHash       String
+  attempts       Int       @default(0)
+  maxAttempts    Int       @default(3)
+  ipAddress      String?
+  lastSentAt     DateTime  @default(now())
+  expiresAt      DateTime
+  consumedAt     DateTime?
+  createdAt      DateTime  @default(now())
+
+  user    User?        @relation(fields: [userId], references: [id])
+  session AuthSession? @relation(fields: [sessionId], references: [id])
+
+  @@index([recipientHash, purpose])
+  @@index([recipientEmail, purpose])
+  @@index([userId, purpose])
+  @@index([sessionId, purpose])
+  @@index([expiresAt])
+}
+
+model RecoveryCode {
+  id        String    @id @default(uuid())
+  userId    String
+  batchId   String
+  codeHash  String
+  usedAt    DateTime?
+  usedIp    String?
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, codeHash])
+  @@index([userId])
+  @@index([batchId])
+}
+
+model TrustedDevice {
+  id         String    @id @default(uuid())
+  userId     String
+  deviceHash String
+  deviceName String
+  clientType String    @default("WEB")
+  userAgent  String?
+  lastIp     String?
+  trustedAt  DateTime  @default(now())
+  lastSeenAt DateTime  @default(now())
+  revokedAt  DateTime?
+  createdAt  DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, deviceHash])
+  @@index([userId])
 }
 

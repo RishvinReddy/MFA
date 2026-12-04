@@ -308,6 +308,12 @@ describe('E2E Verification Gate - Milestone 2', () => {
         expect(adminVerifyVoice.status).toBe(200);
         expect(adminVerifyVoice.body.next).toBe("MFA");
 
+        // Simulate next 30s TOTP time-step window between enrollment setup and login verification
+        await prisma.totpSecret.updateMany({
+            where: { userId: primaryAdminId },
+            data: { lastUsedStep: Math.floor(Date.now() / 30000) - 2 }
+        });
+
         // Pass TOTP to finalize session
         const adminMfa = await request(app)
             .post('/api/mfa/totp/verify-login')
@@ -401,6 +407,12 @@ describe('E2E Verification Gate - Milestone 2', () => {
             .attach('voice', dummyVoicePath);
 
         expect(verifyResVoice.status).toBe(200);
+
+        // Simulate next 30s TOTP time-step window between enrollment setup and login verification
+        await prisma.totpSecret.updateMany({
+            where: { userId: userBId },
+            data: { lastUsedStep: Math.floor(Date.now() / 30000) - 2 }
+        });
 
         const userBMfa = await request(app)
             .post('/api/mfa/totp/verify-login')

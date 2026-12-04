@@ -105,8 +105,43 @@ async function validateJwtAndSession(req: Request): Promise<{ principal: Authent
         throw new AppError(403, 'Forbidden: Session has been revoked or terminated');
     }
 
-    if (!session.expiresAt || session.expiresAt <= new Date()) {
+    const now = new Date();
+    if (!session.expiresAt || session.expiresAt <= now) {
         throw new AppError(401, 'Unauthorized: Session expired');
+    }
+
+    if (
+        session.lastActivityAt &&
+        session.idleTimeoutSeconds &&
+        now.getTime() - session.lastActivityAt.getTime() > session.idleTimeoutSeconds * 1000
+    ) {
+        await prisma.$transaction([
+            prisma.authSession.updateMany({
+                where: { id: session.id, revokedAt: null },
+                data: {
+                    status: 'TERMINATED',
+                    isActive: false,
+                    revokedAt: now,
+                    revokedReason: 'SESSION_IDLE_TIMEOUT',
+                    refreshTokenHash: null,
+                },
+            }),
+            prisma.refreshToken.updateMany({
+                where: { sessionId: session.id, revokedAt: null },
+                data: {
+                    revokedAt: now,
+                    revokeReason: 'SESSION_IDLE_TIMEOUT',
+                },
+            }),
+        ]);
+        throw new AppError(401, 'Unauthorized: Session expired due to inactivity');
+    }
+
+    if (!session.lastActivityAt || now.getTime() - session.lastActivityAt.getTime() > 60 * 1000) {
+        await prisma.authSession.updateMany({
+            where: { id: session.id, revokedAt: null },
+            data: { lastActivityAt: now },
+        });
     }
 
     if (session.user.status !== 'ACTIVE') {

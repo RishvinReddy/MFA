@@ -2,6 +2,34 @@
 import { startAuthentication, startRegistration } from '@simplewebauthn/browser';
 
 const BASE_URL = "http://localhost:8080";
+let inMemoryCsrfToken: string | null = null;
+
+function getCookieValue(name: string): string | null {
+    if (typeof document === 'undefined') return null;
+    const parts = document.cookie.split(';');
+    for (const part of parts) {
+        const idx = part.indexOf('=');
+        if (idx <= 0) continue;
+        if (part.slice(0, idx).trim() === name) {
+            try {
+                return decodeURIComponent(part.slice(idx + 1).trim());
+            } catch {
+                return part.slice(idx + 1).trim();
+            }
+        }
+    }
+    return null;
+}
+
+export function getCsrfToken(): string | null {
+    return getCookieValue('bs_csrf') || inMemoryCsrfToken;
+}
+
+function captureCsrfFromResult(result: any) {
+    if (result && typeof result.csrfToken === 'string' && result.csrfToken) {
+        inMemoryCsrfToken = result.csrfToken;
+    }
+}
 
 export const api = {
     async login(data: any) {
@@ -13,8 +41,10 @@ export const api = {
 
         const res = await fetch(`${BASE_URL}/api/auth/login`, {
             method: "POST",
+            credentials: "include",
             headers: {
-                "Content-Type": "application/json"
+                "Content-Type": "application/json",
+                "x-client-type": "WEB"
             },
             body: JSON.stringify(payload)
         });
@@ -115,7 +145,6 @@ export const api = {
         }
 
         return result;
-        return result;
     },
 
     async getBiometricStats() {
@@ -139,19 +168,32 @@ export const api = {
         sessionStorage.setItem('accessToken', token);
     },
 
-    async refresh(token: string) {
-        const res = await fetch(`${BASE_URL}/api/auth/refresh-token`, {
+    async refresh() {
+        const headers: Record<string, string> = {
+            "Content-Type": "application/json",
+            "x-client-type": "WEB",
+        };
+        const csrfToken = getCsrfToken();
+        if (csrfToken) {
+            headers["x-csrf-token"] = csrfToken;
+        }
+
+        const res = await fetch(`${BASE_URL}/api/auth/refresh`, {
             method: "POST",
-            headers: {
-                "Content-Type": "application/json"
-            },
-            body: JSON.stringify({ refreshToken: token })
+            credentials: "include",
+            headers,
+            body: JSON.stringify({})
         });
 
         const result = await res.json();
 
         if (!res.ok) {
             throw new Error(result?.error?.message || result?.message || "Refresh failed");
+        }
+
+        captureCsrfFromResult(result);
+        if (result.accessToken) {
+            sessionStorage.setItem('accessToken', result.accessToken);
         }
 
         return result;
@@ -176,14 +218,17 @@ export const api = {
     async verifyLoginTotp(userId: string, token: string, sessionId: string) {
         const res = await fetch(`${BASE_URL}/api/mfa/totp/verify-login`, {
             method: "POST",
-            headers: { 
+            credentials: "include",
+            headers: {
                 "Content-Type": "application/json",
-                "x-session-id": sessionId
+                "x-session-id": sessionId,
+                "x-client-type": "WEB"
             },
             body: JSON.stringify({ userId, token })
         });
         const result = await res.json();
         if (!res.ok) throw new Error(result?.error?.message || result?.message || "MFA Login Verification Failed");
+        captureCsrfFromResult(result);
         return result;
     },
     async getSessionStatus(sessionId: string) {
@@ -209,8 +254,6 @@ export const api = {
             if (enrollmentToken) headers["x-enrollment-token"] = enrollmentToken;
         }
 
-        console.log(`[API Debug] generateChallenge (${mode}, ${type}) headers:`, JSON.stringify(headers));
-
         const res = await fetch(`${BASE_URL}/api/auth/generate-challenge?type=${type}`, {
             method: "POST",
             headers
@@ -219,20 +262,26 @@ export const api = {
         if (!res.ok) throw new Error(result?.error?.message || result?.message || "Failed to generate challenge");
         return result;
     },
-    async sendEmailOtp(userId: string) {
+    async sendEmailOtp(userId?: string, sessionId?: string) {
+        const sid = sessionId || sessionStorage.getItem("sessionId") || "";
+        const headers: Record<string, string> = { "Content-Type": "application/json" };
+        if (sid) headers["x-session-id"] = sid;
         const res = await fetch(`${BASE_URL}/api/mfa/send-email-code`, {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ userId })
+            headers,
+            body: JSON.stringify(userId ? { userId } : {})
         });
         const result = await res.json();
         if (!res.ok) throw new Error(result?.error?.message || result?.message || "Failed to send email OTP");
         return result;
     },
-    async verifyEmailRegistration(userId: string, token: string) {
+    async verifyEmailRegistration(userId: string, token: string, sessionId?: string) {
+        const sid = sessionId || sessionStorage.getItem("sessionId") || "";
+        const headers: Record<string, string> = { "Content-Type": "application/json" };
+        if (sid) headers["x-session-id"] = sid;
         const res = await fetch(`${BASE_URL}/api/mfa/verify-email`, {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers,
             body: JSON.stringify({ userId, token })
         });
         const result = await res.json();
@@ -240,7 +289,7 @@ export const api = {
         return result;
     },
     async sendPreRegOtp(email: string) {
-        const res = await fetch(`${BASE_URL}/api/mfa/send-pre-reg-otp`, {
+        const res = await fetch(`${BASE_URL}/api/mfa/email/send-pre-reg`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ email })
@@ -250,7 +299,7 @@ export const api = {
         return result;
     },
     async verifyPreRegOtp(email: string, code: string) {
-        const res = await fetch(`${BASE_URL}/api/mfa/verify-pre-reg-otp`, {
+        const res = await fetch(`${BASE_URL}/api/mfa/email/verify-pre-reg`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ email, code })
@@ -258,17 +307,6 @@ export const api = {
         const result = await res.json();
         if (!res.ok) throw new Error(result?.error?.message || result?.message || "Verification Failed");
         return result;
-    },
-    // Mock Biometric Endpoints for Demo
-    async verify(blob: Blob, userId: string, type: string) {
-        console.log(`[Mock] Verifying ${type} for ${userId}`);
-        await new Promise(r => setTimeout(r, 1000));
-        return { success: true, data: { verified: true, score: 0.98 }, error: null as string | null };
-    },
-    async enroll(blob: Blob, userId: string, type: string) {
-        console.log(`[Mock] Enrolling ${type} for ${userId}`);
-        await new Promise(r => setTimeout(r, 1000));
-        return { success: true, data: { verified: true, score: 1.0 }, error: null as string | null };
     },
 
     async setupMfa(enrollmentToken?: string) {
@@ -383,57 +421,210 @@ export const api = {
     },
 
     webauthn: {
-        async getRegistrationOptions() {
-            const token = sessionStorage.getItem('accessToken');
-            const res = await fetch(`${BASE_URL}/api/webauthn/register/challenge`, {
+        async getRegistrationOptions(enrollmentToken?: string) {
+            const headers: Record<string, string> = {};
+            if (enrollmentToken) {
+                headers["x-enrollment-token"] = enrollmentToken;
+            } else {
+                const token = sessionStorage.getItem('accessToken');
+                if (token) headers["Authorization"] = `Bearer ${token}`;
+            }
+            const res = await fetch(`${BASE_URL}/api/webauthn/register/options`, {
                 method: "POST",
-                headers: { "Authorization": `Bearer ${token}` }
+                headers
             });
             if (!res.ok) {
                 const errData = await res.json().catch(() => ({}));
-                throw new Error(errData.error || errData.message || "Failed to get registration options");
+                throw new Error(errData?.error?.message || errData.error || errData.message || "Failed to get registration options");
             }
             return res.json();
         },
-        async verifyRegistration(data: any) {
-            const token = sessionStorage.getItem('accessToken');
+        async verifyRegistration(data: any, enrollmentToken?: string) {
+            const headers: Record<string, string> = { "Content-Type": "application/json" };
+            if (enrollmentToken) {
+                headers["x-enrollment-token"] = enrollmentToken;
+            } else {
+                const token = sessionStorage.getItem('accessToken');
+                if (token) headers["Authorization"] = `Bearer ${token}`;
+            }
+            const payload = data.response
+                ? { response: data.response, deviceName: data.deviceName }
+                : { response: data };
+
             const res = await fetch(`${BASE_URL}/api/webauthn/register/verify`, {
                 method: "POST",
-                headers: {
-                    "Content-Type": "application/json",
-                    "Authorization": `Bearer ${token}`
-                },
-                body: JSON.stringify(data.response ? data.response : data) // Handle potential wrapper
-            });
-            if (!res.ok) {
-                const errData = await res.json().catch(() => ({}));
-                throw new Error(errData.error || errData.message || "Failed to verify registration");
-            }
-            return res.json();
-        },
-        async getAuthOptions(payload: { email?: string, userId?: string }) {
-            const res = await fetch(`${BASE_URL}/api/webauthn/login/challenge`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
+                headers,
                 body: JSON.stringify(payload)
             });
             if (!res.ok) {
                 const errData = await res.json().catch(() => ({}));
-                throw new Error(errData.error || errData.message || "Failed to get auth options");
+                throw new Error(errData?.error?.message || errData.error || errData.message || "Failed to verify registration");
             }
             return res.json();
         },
-        async verifyAuth(userId: string, response: any) {
-            const res = await fetch(`${BASE_URL}/api/webauthn/login/verify`, {
+        async getAuthOptions(payload: { email?: string, userId?: string }, sessionId?: string) {
+            const sid = sessionId || sessionStorage.getItem('sessionId') || '';
+            const res = await fetch(`${BASE_URL}/api/webauthn/authenticate/options`, {
                 method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ userId, body: response })
+                headers: {
+                    "Content-Type": "application/json",
+                    ...(sid ? { "x-session-id": sid } : {})
+                },
+                body: JSON.stringify(payload)
             });
             if (!res.ok) {
                 const errData = await res.json().catch(() => ({}));
-                throw new Error(errData.error || errData.message || "Failed to verify authentication");
+                throw new Error(errData?.error?.message || errData.error || errData.message || "Failed to get auth options");
             }
             return res.json();
+        },
+        async verifyAuth(userId: string, response: any, sessionId?: string) {
+            const sid = sessionId || sessionStorage.getItem('sessionId') || '';
+            const res = await fetch(`${BASE_URL}/api/webauthn/authenticate/verify`, {
+                method: "POST",
+                credentials: "include",
+                headers: {
+                    "Content-Type": "application/json",
+                    "x-client-type": "WEB",
+                    ...(sid ? { "x-session-id": sid } : {})
+                },
+                body: JSON.stringify({ userId, response })
+            });
+            if (!res.ok) {
+                const errData = await res.json().catch(() => ({}));
+                throw new Error(errData?.error?.message || errData.error || errData.message || "Failed to verify authentication");
+            }
+            const result = await res.json();
+            captureCsrfFromResult(result);
+            return result;
+        },
+        async listCredentials() {
+            const token = sessionStorage.getItem('accessToken');
+            const res = await fetch(`${BASE_URL}/api/webauthn/credentials`, {
+                headers: { "Authorization": `Bearer ${token}` }
+            });
+            const result = await res.json();
+            if (!res.ok) throw new Error(result?.error?.message || result?.message || "Failed to list credentials");
+            return result.credentials || [];
+        },
+        async revokeCredential(credentialId: string) {
+            const token = sessionStorage.getItem('accessToken');
+            const res = await fetch(`${BASE_URL}/api/webauthn/credentials/${encodeURIComponent(credentialId)}`, {
+                method: "DELETE",
+                headers: { "Authorization": `Bearer ${token}` }
+            });
+            const result = await res.json();
+            if (!res.ok) throw new Error(result?.error?.message || result?.message || "Failed to revoke passkey");
+            return result;
+        }
+    },
+
+    sessions: {
+        async list() {
+            const token = sessionStorage.getItem('accessToken');
+            const res = await fetch(`${BASE_URL}/api/auth/sessions`, {
+                headers: { "Authorization": `Bearer ${token}` }
+            });
+            const result = await res.json();
+            if (!res.ok) throw new Error(result?.error?.message || result?.message || "Failed to load sessions");
+            return result;
+        },
+        async revoke(sessionId: string) {
+            const token = sessionStorage.getItem('accessToken');
+            const res = await fetch(`${BASE_URL}/api/auth/sessions/${encodeURIComponent(sessionId)}`, {
+                method: "DELETE",
+                headers: { "Authorization": `Bearer ${token}` }
+            });
+            const result = await res.json();
+            if (!res.ok) throw new Error(result?.error?.message || result?.message || "Failed to revoke session");
+            return result;
+        },
+        async revokeOthers() {
+            const token = sessionStorage.getItem('accessToken');
+            const res = await fetch(`${BASE_URL}/api/auth/sessions/revoke-others`, {
+                method: "POST",
+                headers: { "Authorization": `Bearer ${token}` }
+            });
+            const result = await res.json();
+            if (!res.ok) throw new Error(result?.error?.message || result?.message || "Failed to revoke other sessions");
+            return result;
+        },
+        async logoutAll() {
+            const token = sessionStorage.getItem('accessToken');
+            const csrfToken = getCsrfToken();
+            const res = await fetch(`${BASE_URL}/api/auth/logout-all`, {
+                method: "POST",
+                credentials: "include",
+                headers: {
+                    "Authorization": `Bearer ${token}`,
+                    ...(csrfToken ? { "x-csrf-token": csrfToken } : {})
+                }
+            });
+            const result = await res.json();
+            if (!res.ok) throw new Error(result?.error?.message || result?.message || "Failed to log out all sessions");
+            inMemoryCsrfToken = null;
+            return result;
+        },
+        async listDevices() {
+            const token = sessionStorage.getItem('accessToken');
+            const res = await fetch(`${BASE_URL}/api/auth/devices`, {
+                headers: { "Authorization": `Bearer ${token}` }
+            });
+            const result = await res.json();
+            if (!res.ok) throw new Error(result?.error?.message || result?.message || "Failed to load devices");
+            return result;
+        },
+        async revokeDevice(deviceId: string) {
+            const token = sessionStorage.getItem('accessToken');
+            const res = await fetch(`${BASE_URL}/api/auth/devices/${encodeURIComponent(deviceId)}`, {
+                method: "DELETE",
+                headers: { "Authorization": `Bearer ${token}` }
+            });
+            const result = await res.json();
+            if (!res.ok) throw new Error(result?.error?.message || result?.message || "Failed to revoke device");
+            return result;
+        }
+    },
+
+    recovery: {
+        async generateCodes(enrollmentToken?: string) {
+            const headers: Record<string, string> = { "Content-Type": "application/json" };
+            if (enrollmentToken) {
+                headers["x-enrollment-token"] = enrollmentToken;
+            } else {
+                const token = sessionStorage.getItem('accessToken');
+                if (token) headers["Authorization"] = `Bearer ${token}`;
+            }
+            const res = await fetch(`${BASE_URL}/api/mfa/recovery/generate`, {
+                method: "POST",
+                headers
+            });
+            const result = await res.json();
+            if (!res.ok) throw new Error(result?.error?.message || result?.message || "Failed to generate recovery codes");
+            return result;
+        },
+        async getStatus() {
+            const token = sessionStorage.getItem('accessToken');
+            const res = await fetch(`${BASE_URL}/api/mfa/recovery/status`, {
+                headers: { "Authorization": `Bearer ${token}` }
+            });
+            const result = await res.json();
+            if (!res.ok) throw new Error(result?.error?.message || result?.message || "Failed to load recovery status");
+            return result;
+        },
+        async verifyCode(code: string, sessionId?: string) {
+            const sid = sessionId || sessionStorage.getItem('sessionId') || '';
+            const res = await fetch(`${BASE_URL}/api/mfa/recovery/verify`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    ...(sid ? { "x-session-id": sid } : {})
+                },
+                body: JSON.stringify({ code })
+            });
+            const result = await res.json();
+            if (!res.ok) throw new Error(result?.error?.message || result?.message || "Recovery verification failed");
+            return result;
         }
     },
 

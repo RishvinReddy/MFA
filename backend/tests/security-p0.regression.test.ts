@@ -5,6 +5,7 @@ import app from '../src/index';
 import prisma from '../src/prisma';
 import { generateToken } from '../src/authUtils';
 import { CryptoService } from '../src/services/crypto.service';
+import { EmailOtpService } from '../src/services/emailOtp.service';
 
 describe('P0 Security Regression Suite', () => {
     const createdUserIds: string[] = [];
@@ -73,8 +74,11 @@ describe('P0 Security Regression Suite', () => {
             await prisma.trustEvent.deleteMany({ where: { userId: { in: createdUserIds } } });
             await prisma.securityEvent.deleteMany({ where: { userId: { in: createdUserIds } } });
             await prisma.livenessChallenge.deleteMany({ where: { userId: { in: createdUserIds } } });
-            await prisma.authSession.deleteMany({ where: { userId: { in: createdUserIds } } });
+            await prisma.emailOtpChallenge.deleteMany({ where: { userId: { in: createdUserIds } } });
+            await prisma.trustedDevice.deleteMany({ where: { userId: { in: createdUserIds } } });
+            await prisma.recoveryCode.deleteMany({ where: { userId: { in: createdUserIds } } });
             await prisma.refreshToken.deleteMany({ where: { userId: { in: createdUserIds } } });
+            await prisma.authSession.deleteMany({ where: { userId: { in: createdUserIds } } });
             await prisma.totpSecret.deleteMany({ where: { userId: { in: createdUserIds } } });
             await prisma.enrollmentToken.deleteMany({ where: { userId: { in: createdUserIds } } });
             await prisma.enrollmentState.deleteMany({ where: { userId: { in: createdUserIds } } });
@@ -240,27 +244,50 @@ describe('P0 Security Regression Suite', () => {
             expect(() => CryptoService.decryptTotpSecret(tampered)).toThrow();
         });
 
-        it('verifies email OTP using encrypted TotpSecret without KMS_SECRET and blocks cross-user IDOR', async () => {
-            const userA = await createTestUserWithSession('USER', { sessionStatus: 'CHALLENGE_REQUIRED' });
+        it('verifies login TOTP using encrypted TotpSecret without KMS_SECRET and verifies independent Email OTP with cross-user IDOR blocked', async () => {
+            const userA = await createTestUserWithSession('USER', { sessionStatus: 'VOICE_VERIFIED' });
             const userB = await createTestUserWithSession('USER', { sessionStatus: 'CHALLENGE_REQUIRED' });
 
             await prisma.user.update({ where: { id: userA.user.id }, data: { emailVerified: false } });
-            const code = speakeasy.totp({ secret: userA.totpBase32, encoding: 'base32' });
+            const totpCode = speakeasy.totp({ secret: userA.totpBase32, encoding: 'base32' });
 
-            // Cross-user IDOR rejected
+            let capturedEmailOtp = '';
+            const transportSpy = jest
+                .spyOn(EmailOtpService, 'sendTransport')
+                .mockImplementation(async (_email, otp) => {
+                    capturedEmailOtp = otp;
+                });
+
+            // Cross-user IDOR on verify-email rejected
             const idorRes = await request(app)
                 .post('/api/mfa/verify-email')
                 .set('x-session-id', userB.session.id)
-                .send({ userId: userA.user.id, token: code });
+                .send({ userId: userA.user.id, token: '000000' });
             expect(idorRes.status).toBe(403);
 
-            // Legitimate verifyEmail succeeds without KMS_SECRET
-            const okRes = await request(app)
+            // Legitimate independent Email OTP issue + verify succeeds
+            const sendRes = await request(app)
+                .post('/api/mfa/send-email-code')
+                .set('x-session-id', userA.session.id)
+                .send({ userId: userA.user.id });
+            expect(sendRes.status).toBe(200);
+            expect(capturedEmailOtp).toMatch(/^\d{6}$/);
+
+            const okEmailRes = await request(app)
                 .post('/api/mfa/verify-email')
                 .set('x-session-id', userA.session.id)
-                .send({ userId: userA.user.id, token: code });
-            expect(okRes.status).toBe(200);
-            expect(okRes.body.success).toBe(true);
+                .send({ userId: userA.user.id, token: capturedEmailOtp });
+            expect(okEmailRes.status).toBe(200);
+            expect(okEmailRes.body.success).toBe(true);
+            transportSpy.mockRestore();
+
+            // TOTP login verifies decrypted AES-GCM secret without KMS_SECRET
+            const totpRes = await request(app)
+                .post('/api/mfa/totp/verify-login')
+                .set('x-session-id', userA.session.id)
+                .send({ userId: userA.user.id, token: totpCode });
+            expect(totpRes.status).toBe(200);
+            expect(totpRes.body.accessToken).toBeTruthy();
         });
     });
 

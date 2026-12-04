@@ -49,8 +49,46 @@ const UserSettings: React.FC = () => {
         setTimeout(() => setSaved(false), 2000);
     };
 
-    const revokeSession = (id: string) => {
-        setSessions(prev => prev.filter(s => s.id !== id));
+    useEffect(() => {
+        if (activeSection !== 'sessions') return;
+        api.sessions.list()
+            .then((data) => {
+                if (data?.sessions) {
+                    setSessions(
+                        data.sessions.map((s: any) => ({
+                            id: s.id,
+                            device: s.deviceName || s.device || `${s.clientType || 'WEB'} Session`,
+                            type: s.clientType === 'MOBILE' ? 'MOBILE' : s.clientType === 'DESKTOP' ? 'LAPTOP' : 'DESKTOP',
+                            active: s.isCurrent && s.status === 'ACTIVE' && !s.revokedAt,
+                            revoked: Boolean(s.revokedAt) || s.status === 'TERMINATED',
+                            location: s.clientType || 'WEB',
+                            ip: s.ipAddress || 'unknown',
+                            lastSeen: s.lastActivityAt ? new Date(s.lastActivityAt).toLocaleString() : new Date(s.createdAt).toLocaleString(),
+                        }))
+                    );
+                }
+            })
+            .catch(() => {
+                setSessions([]);
+            });
+    }, [activeSection]);
+
+    const revokeSession = async (id: string) => {
+        try {
+            await api.sessions.revoke(id);
+            setSessions(prev => prev.filter(s => s.id !== id));
+        } catch (err) {
+            console.error('Failed to revoke session:', err);
+        }
+    };
+
+    const revokeAllOtherSessions = async () => {
+        try {
+            await api.sessions.revokeOthers();
+            setSessions(prev => prev.filter(s => s.active));
+        } catch (err) {
+            console.error('Failed to revoke other sessions:', err);
+        }
     };
 
     const deleteKey = (id: string) => {
@@ -497,7 +535,11 @@ const UserSettings: React.FC = () => {
                         <div className="bg-white rounded-xl border border-slate-200 p-8 shadow-sm animate-fade-in">
                             <div className="flex justify-between items-center mb-6">
                                 <h3 className="text-lg font-bold text-slate-900">Active Sessions</h3>
-                                <button className="text-xs font-bold text-red-600 border border-red-200 bg-red-50 px-3 py-2 rounded-lg hover:bg-red-100 transition-colors flex items-center">
+                                <button
+                                    type="button"
+                                    onClick={revokeAllOtherSessions}
+                                    className="text-xs font-bold text-red-600 border border-red-200 bg-red-50 px-3 py-2 rounded-lg hover:bg-red-100 transition-colors flex items-center"
+                                >
                                     <LogOut className="w-3 h-3 mr-2" /> Revoke All Other Sessions
                                 </button>
                             </div>

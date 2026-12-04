@@ -1,6 +1,31 @@
 import express from 'express';
-import { register, bootstrapAdmin, login, logout, me, getMyAuditLogs, getMyAiTelemetry, refreshToken, getSessionStatus, getEnrollmentStatus, continuousVerify, generateLivenessChallenge } from '../controllers/auth.controller';
-import { requireActiveSession, requireActiveSessionOrEnrollmentToken, requireAuthenticatedContext, loginLimiter } from '../middleware';
+import {
+    register,
+    bootstrapAdmin,
+    login,
+    logout,
+    logoutAll,
+    listSessions,
+    revokeMySession,
+    revokeOtherSessions,
+    listMyDevices,
+    revokeMyDevice,
+    me,
+    getMyAuditLogs,
+    getMyAiTelemetry,
+    refreshToken,
+    getSessionStatus,
+    getEnrollmentStatus,
+    continuousVerify,
+    generateLivenessChallenge,
+} from '../controllers/auth.controller';
+import {
+    requireActiveSession,
+    requireActiveSessionOrEnrollmentToken,
+    requireAuthenticatedContext,
+    requireRecentAuthentication,
+    loginLimiter,
+} from '../middleware';
 import multer from 'multer';
 
 const router = express.Router();
@@ -22,6 +47,13 @@ router.post('/generate-challenge', requireAuthenticatedContext, generateLiveness
 router.use(requireActiveSession);
 
 router.post('/logout', logout);
+router.post('/logout-all', logoutAll);
+router.get('/sessions', listSessions);
+router.post('/sessions/revoke-others', revokeOtherSessions);
+router.delete('/sessions/:sessionId', revokeMySession);
+router.post('/sessions/:sessionId/revoke', revokeMySession);
+router.get('/devices', listMyDevices);
+router.delete('/devices/:deviceId', requireRecentAuthentication(900), revokeMyDevice);
 router.post('/continuous-verify', upload.single('face'), continuousVerify);
 router.get('/me', me);
 router.get('/audit', getMyAuditLogs);

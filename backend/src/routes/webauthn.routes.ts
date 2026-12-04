@@ -1,20 +1,30 @@
 import express from 'express';
 import {
-  generateRegistrationOptionsHandler,
-  verifyRegistrationHandler,
-  generateAuthenticationOptionsHandler,
-  verifyAuthenticationHandler
+    generateRegistrationOptionsHandler,
+    verifyRegistrationHandler,
+    generateAuthenticationOptionsHandler,
+    verifyAuthenticationHandler,
+    listCredentialsHandler,
+    revokeCredentialHandler,
 } from '../controllers/webauthn.controller';
-import { requireActiveSession, requireChallengeSession } from '../middleware';
+import {
+    requireActiveSession,
+    requireActiveSessionOrEnrollmentToken,
+    requireChallengeSession,
+    requireRecentAuthentication,
+    loginLimiter,
+} from '../middleware';
 
 const router = express.Router();
 
-router.post('/register/options', requireActiveSession, generateRegistrationOptionsHandler);
-router.post('/register/verify', requireActiveSession, verifyRegistrationHandler);
+router.post('/register/options', requireActiveSessionOrEnrollmentToken, generateRegistrationOptionsHandler);
+router.post('/register/verify', requireActiveSessionOrEnrollmentToken, verifyRegistrationHandler);
 
-// Assuming authentication might happen during challenge state
 router.post('/authenticate/options', requireChallengeSession, generateAuthenticationOptionsHandler);
-router.post('/authenticate/verify', requireChallengeSession, verifyAuthenticationHandler);
+router.post('/authenticate/verify', requireChallengeSession, loginLimiter, verifyAuthenticationHandler);
+
+router.get('/credentials', requireActiveSession, listCredentialsHandler);
+router.delete('/credentials/:credentialId', requireActiveSession, requireRecentAuthentication(900), revokeCredentialHandler);
 
 export { router as webAuthnRoutes };
 export default router;

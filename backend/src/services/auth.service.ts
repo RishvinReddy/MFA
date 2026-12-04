@@ -1,8 +1,10 @@
 import prisma from '../prisma';
 import { AppError } from '../middleware';
-import { generateToken, generateRefreshToken, hashRefreshToken } from '../authUtils';
+import { generateToken } from '../authUtils';
 import { logEvent } from './audit.service';
 import { CryptoService } from './crypto.service';
+import { RefreshTokenService } from './refreshToken.service';
+import { ClientMetadata, normalizeClientType } from '../utils/clientContext';
 import speakeasy from 'speakeasy';
 import QRCode from 'qrcode';
 import { registerSchema, bootstrapAdminSchema } from '../validators/auth.validator';
@@ -253,9 +255,10 @@ export class AuthService {
 
         const result = await CryptoService.verifyPassword(user.passwordHash, password);
 
-        if (result.valid && user.status === 'ENROLLMENT_REQUIRED') {
+        if (result.valid && (user.status === 'ENROLLMENT_REQUIRED' || user.status === 'RECOVERY_REQUIRED')) {
             const rawToken = CryptoService.generateSecureToken(32);
             const tokenHash = CryptoService.hashToken(rawToken);
+            const purpose = user.status === 'RECOVERY_REQUIRED' ? 'MFA_RECOVERY' : 'INITIAL_ENROLLMENT';
 
             await prisma.enrollmentToken.deleteMany({ where: { userId: user.id } });
 
@@ -263,7 +266,7 @@ export class AuthService {
                 data: {
                     userId: user.id,
                     tokenHash,
-                    purpose: 'INITIAL_ENROLLMENT',
+                    purpose,
                     expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
                 },
             });
@@ -271,7 +274,7 @@ export class AuthService {
             await logEvent({
                 action: 'ENROLLMENT_RECOVERY_STARTED',
                 userId: user.id,
-                metadata: { email: normalizedEmail, ip: metadata.ip },
+                metadata: { email: normalizedEmail, ip: metadata.ip, purpose },
             });
 
             return {
@@ -321,17 +324,22 @@ export class AuthService {
         });
 
         // Create Pre-MFA Session with explicit 15-minute expiry
+        const clientType = normalizeClientType(metadata.clientType);
         const session = await prisma.authSession.create({
             data: {
                 userId: user.id,
                 ipAddress: metadata.ip || 'unknown',
                 device: metadata.device || 'unknown',
                 userAgent: metadata.userAgent,
+                clientType,
+                deviceId: metadata.deviceId,
+                deviceName: metadata.deviceName || metadata.device || `${clientType} Client`,
                 status: 'CHALLENGE_REQUIRED',
                 mfaRequired: true,
                 isSuccessful: false,
                 isActive: true,
                 expiresAt: new Date(Date.now() + 15 * 60 * 1000),
+                lastActivityAt: new Date(),
                 riskLevel: 'PENDING',
             },
         });
@@ -351,8 +359,17 @@ export class AuthService {
         };
     }
 
-    // Generate Final Tokens after successful MFA/Fusion
-    async finalizeSession(sessionId: string, userId: string, trustState: string) {
+    // Generate Final Tokens after successful MFA/Fusion/WebAuthn
+    async finalizeSession(
+        sessionId: string,
+        userId: string,
+        trustState: string,
+        options?: {
+            authMethod?: string;
+            assuranceLevel?: 'MULTIFACTOR' | 'HIGH';
+            metadata?: Partial<ClientMetadata>;
+        }
+    ) {
         const user = await prisma.user.findUnique({ where: { id: userId } });
         if (!user) throw new AppError(404, 'User not found');
         if (user.status !== 'ACTIVE') {
@@ -363,21 +380,31 @@ export class AuthService {
         if (!existingSession || existingSession.userId !== userId || !existingSession.isActive || existingSession.revokedAt) {
             throw new AppError(403, 'Session is invalid or revoked');
         }
+        if (existingSession.expiresAt && existingSession.expiresAt <= new Date()) {
+            throw new AppError(401, 'Challenge session has expired');
+        }
 
-        const nowSeconds = Math.floor(Date.now() / 1000);
+        const now = new Date();
+        const nowSeconds = Math.floor(now.getTime() / 1000);
+        const assuranceLevel = options?.assuranceLevel || 'MULTIFACTOR';
+        const clientType = normalizeClientType(options?.metadata?.clientType || existingSession.clientType);
+        const deviceId = options?.metadata?.deviceId || existingSession.deviceId || undefined;
+        const deviceName = options?.metadata?.deviceName || existingSession.deviceName || existingSession.device || undefined;
+        const ipAddress = options?.metadata?.ipAddress || existingSession.ipAddress || 'unknown';
+        const userAgent = options?.metadata?.userAgent || existingSession.userAgent || undefined;
+        const authMethod = options?.authMethod || existingSession.authMethod || 'PASSWORD_BIOMETRIC_TOTP';
+
         const tokenPayload = {
             id: user.id,
             userId: user.id,
             email: user.email,
             role: user.role,
             sessionId,
-            assuranceLevel: 'MULTIFACTOR' as const,
+            assuranceLevel,
             authTime: nowSeconds,
         };
         const accessToken = generateToken(tokenPayload);
-        const refreshToken = generateRefreshToken(tokenPayload);
-        const refreshTokenHash = hashRefreshToken(refreshToken);
-        const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+        const expiresAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
 
         await prisma.authSession.update({
             where: { id: sessionId },
@@ -385,13 +412,46 @@ export class AuthService {
                 status: 'ACTIVE',
                 trustState,
                 isSuccessful: true,
-                refreshTokenHash,
                 expiresAt,
-                lastAuthenticatedAt: new Date(),
+                lastAuthenticatedAt: now,
+                lastActivityAt: now,
                 isActive: true,
+                authMethod,
+                clientType,
+                deviceId,
+                deviceName,
             },
         });
 
-        return { accessToken, refreshToken, user: tokenPayload };
+        const issuedRefresh = await RefreshTokenService.issueInitialRefreshToken({
+            userId: user.id,
+            sessionId,
+            clientType,
+            deviceId,
+            deviceName,
+            ipAddress,
+            userAgent,
+        });
+
+        await logEvent({
+            action: 'SESSION_FINALIZED',
+            userId: user.id,
+            metadata: {
+                sessionId,
+                authMethod,
+                clientType,
+                trustState,
+            },
+            ipAddress,
+        });
+
+        return {
+            accessToken,
+            refreshToken: issuedRefresh.rawToken,
+            expiresAt: issuedRefresh.expiresAt,
+            sessionId,
+            clientType,
+            user: tokenPayload,
+        };
     }
 }

@@ -5,20 +5,22 @@ export interface AuditLogEntry {
     userId?: string;
     action: string;
     metadata?: any;
+    ipAddress?: string;
 }
 
 /**
  * Logs a security event
  */
 export async function logEvent(entry: AuditLogEntry) {
-    const { userId, action, metadata } = entry;
+    const { userId, action, metadata, ipAddress } = entry;
 
     try {
         await prisma.auditLog.create({
             data: {
                 userId,
                 action,
-                metadata: metadata || {}
+                metadata: metadata || {},
+                ...(ipAddress ? { ipAddress } : {})
             }
         });
         logger.info(`[AUDIT] Action: ${action}, User: ${userId || 'System'}`, { action, userId, metadata });

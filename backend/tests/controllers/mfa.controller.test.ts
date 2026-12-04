@@ -1,10 +1,11 @@
 import { Request, Response } from 'express';
 import { verifyPreRegOtp } from '../../src/controllers/mfa.controller';
-import { cacheService } from '../../src/services/cache.service';
+import { EmailOtpService } from '../../src/services/emailOtp.service';
+import { AppError } from '../../src/middleware';
 
-jest.mock('../../src/services/cache.service');
+jest.mock('../../src/services/emailOtp.service');
 
-describe('MFA Controller - Cache Isolation', () => {
+describe('MFA Controller - Pre-Registration Email OTP Hardening', () => {
     let mockReq: Partial<Request>;
     let mockRes: Partial<Response>;
     let statusMock: jest.Mock;
@@ -14,48 +15,61 @@ describe('MFA Controller - Cache Isolation', () => {
         jsonMock = jest.fn();
         statusMock = jest.fn().mockReturnValue({ json: jsonMock });
         mockReq = {
-            body: { email: 'test@example.com', code: '123456' }
+            body: { email: 'test@example.com', code: '123456' },
+            ip: '127.0.0.1',
         };
         mockRes = {
             status: statusMock as any,
-            json: jsonMock as any
+            json: jsonMock as any,
         };
         jest.clearAllMocks();
     });
 
-    it('should return 400 when CacheService verifyOtp returns TOO_MANY_ATTEMPTS', async () => {
-        (cacheService.verifyOtp as jest.Mock).mockResolvedValue('TOO_MANY_ATTEMPTS');
+    it('returns 429 when EmailOtpService.verifyOtp rejects due to too many attempts', async () => {
+        (EmailOtpService.verifyOtp as jest.Mock).mockRejectedValue(
+            new AppError(429, 'Too many failed attempts. Request a new code.')
+        );
 
         await verifyPreRegOtp(mockReq as Request, mockRes as Response);
 
-        expect(cacheService.verifyOtp).toHaveBeenCalledWith('bioshield:otp:prereg:test@example.com', '123456', 3);
-        expect(statusMock).toHaveBeenCalledWith(400);
-        expect(jsonMock).toHaveBeenCalledWith({ success: false, message: "Too many failed attempts. Request a new code." });
+        expect(EmailOtpService.verifyOtp).toHaveBeenCalledWith({
+            purpose: 'PRE_REG',
+            email: 'test@example.com',
+            code: '123456',
+            ipAddress: '127.0.0.1',
+        });
+        expect(statusMock).toHaveBeenCalledWith(429);
+        expect(jsonMock).toHaveBeenCalledWith({
+            success: false,
+            message: 'Too many failed attempts. Request a new code.',
+        });
     });
 
-    it('should return 400 when CacheService verifyOtp returns INVALID_CODE', async () => {
-        (cacheService.verifyOtp as jest.Mock).mockResolvedValue('INVALID_CODE');
+    it('returns 400 when EmailOtpService.verifyOtp rejects an invalid code', async () => {
+        (EmailOtpService.verifyOtp as jest.Mock).mockRejectedValue(
+            new AppError(400, 'Invalid verification code')
+        );
 
         await verifyPreRegOtp(mockReq as Request, mockRes as Response);
 
         expect(statusMock).toHaveBeenCalledWith(400);
-        expect(jsonMock).toHaveBeenCalledWith({ success: false, message: "Invalid verification code" });
+        expect(jsonMock).toHaveBeenCalledWith({ success: false, message: 'Invalid verification code' });
     });
 
-    it('should return 500 when CacheService verifyOtp returns ERROR safely falling back', async () => {
-        (cacheService.verifyOtp as jest.Mock).mockResolvedValue('ERROR');
+    it('returns 500 on unexpected verification service failure', async () => {
+        (EmailOtpService.verifyOtp as jest.Mock).mockRejectedValue(new Error('DB connection error'));
 
         await verifyPreRegOtp(mockReq as Request, mockRes as Response);
 
         expect(statusMock).toHaveBeenCalledWith(500);
-        expect(jsonMock).toHaveBeenCalledWith({ success: false, message: "Verification unavailable" });
+        expect(jsonMock).toHaveBeenCalledWith({ success: false, message: 'DB connection error' });
     });
 
-    it('should return success when CacheService verifyOtp returns SUCCESS', async () => {
-        (cacheService.verifyOtp as jest.Mock).mockResolvedValue('SUCCESS');
+    it('returns success when EmailOtpService.verifyOtp succeeds', async () => {
+        (EmailOtpService.verifyOtp as jest.Mock).mockResolvedValue(undefined);
 
         await verifyPreRegOtp(mockReq as Request, mockRes as Response);
 
-        expect(jsonMock).toHaveBeenCalledWith({ success: true, message: "Email verified successfully" });
+        expect(jsonMock).toHaveBeenCalledWith({ success: true, message: 'Email verified successfully' });
     });
 });

@@ -30,22 +30,10 @@ const PalmScanner: React.FC<PalmScannerProps> = ({ userId, onComplete }) => {
             if (progress >= 100) {
                 clearInterval(interval);
                 setStatus(BiometricStatus.VERIFYING);
-                setTimeout(async () => {
-                    try {
-                        const dummyBlob = new Blob(['palm-data-' + Date.now()], { type: 'application/octet-stream' });
-                        let res = await api.verify(dummyBlob, userId, 'palm');
-                        if (!res.success) {
-                            res = await api.enroll(dummyBlob, userId, 'palm');
-                        }
-
-                        setStatus(BiometricStatus.SUCCESS);
-                        setTimeout(() => onComplete(true), 1200);
-
-                    } catch (e) {
-                        setStatus(BiometricStatus.SUCCESS);
-                        setTimeout(() => onComplete(true), 1200);
-                    }
-                }, 1500);
+                setTimeout(() => {
+                    setStatus(BiometricStatus.FAILED);
+                    onComplete(false);
+                }, 400);
             }
         }, 40);
     };

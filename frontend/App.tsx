@@ -27,15 +27,7 @@ import FaceModalityPanel from './components/auth/FaceModalityPanel';
 import VoiceModalityPanel from './components/auth/VoiceModalityPanel';
 import MfaModalityPanel from './components/auth/MfaModalityPanel';
 import { GlobalSecurityAssistant } from './components/GlobalSecurityAssistant';
-
-
-const parseJwt = (token: string) => {
-    try {
-        return JSON.parse(atob(token.split('.')[1]));
-    } catch (e) {
-        return null;
-    }
-};
+import { api, getCsrfToken } from './services/api';
 
 const MainApp: React.FC = () => {
     const [bootComplete, setBootComplete] = useState(false);
@@ -50,10 +42,10 @@ const MainApp: React.FC = () => {
     const handleLock = async () => {
         const token = sessionStorage.getItem('accessToken');
         const sessionId = sessionStorage.getItem('sessionId');
+        const csrfToken = getCsrfToken();
 
         setIsAuthenticated(false);
         sessionStorage.removeItem('accessToken');
-        sessionStorage.removeItem('refreshToken');
         sessionStorage.removeItem('sessionId');
         sessionStorage.removeItem('userId');
         authFlowService.clear();
@@ -62,12 +54,15 @@ const MainApp: React.FC = () => {
 
         if (token) {
             try {
-                const headers: any = {
-                    'Authorization': `Bearer ${token}`
+                const headers: Record<string, string> = {
+                    'Authorization': `Bearer ${token}`,
+                    'x-client-type': 'WEB'
                 };
                 if (sessionId) headers['x-session-id'] = sessionId;
+                if (csrfToken) headers['x-csrf-token'] = csrfToken;
                 await fetch('http://localhost:8080/api/auth/logout', {
                     method: 'POST',
+                    credentials: 'include',
                     headers
                 });
             } catch (err) {
@@ -129,12 +124,25 @@ const MainApp: React.FC = () => {
                             'x-session-id': storedSessionId || ''
                         }
                     });
-                    const resData = await res.json();
+                    let resData = await res.json();
+                    if (!res.ok) {
+                        // Attempt HttpOnly cookie + CSRF silent refresh if access token expired
+                        await api.refresh();
+                        const refreshedToken = sessionStorage.getItem('accessToken') || '';
+                        const retryRes = await fetch(`http://localhost:8080/api/auth/session-status`, {
+                            headers: {
+                                'Authorization': `Bearer ${refreshedToken}`,
+                                'x-session-id': storedSessionId || ''
+                            }
+                        });
+                        resData = await retryRes.json();
+                    }
+
                     if (resData.success && resData.isActive && (resData.status === 'ACTIVE' || resData.status === 'RESTRICTED')) {
-                        const decoded = parseJwt(token);
-                        if (decoded) {
-                            setUsername(decoded.email);
-                            setUserId(decoded.id);
+                        const verifiedUser = await api.getMe();
+                        if (verifiedUser && verifiedUser.id) {
+                            setUsername(verifiedUser.email);
+                            setUserId(verifiedUser.id);
                             setIsAuthenticated(true);
                             if (resData.status === 'RESTRICTED') {
                                 setStage(AuthStage.RESTRICTED);
@@ -209,10 +217,12 @@ const MainApp: React.FC = () => {
         }
     };
 
-    const handleLogin = (accessToken: string, refreshToken: string, user: any) => {
+    const handleLogin = (accessToken: string, _refreshToken: string | undefined, user: any) => {
+        // Refresh token stays exclusively in HttpOnly cookie on WEB clients; never persist in Web Storage.
         sessionStorage.setItem('accessToken', accessToken);
-        sessionStorage.setItem('refreshToken', refreshToken);
-        sessionStorage.setItem('userId', user.id);
+        if (user?.id) {
+            sessionStorage.setItem('userId', user.id);
+        }
 
         setUsername(user.email);
         setUserId(user.id);
