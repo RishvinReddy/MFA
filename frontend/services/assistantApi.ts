@@ -18,17 +18,14 @@ const getHeaders = (includeAuth = true) => {
 
     if (includeAuth) {
         const token = sessionStorage.getItem('accessToken');
+        const sessionId = sessionStorage.getItem('sessionId');
+        const enrollmentToken = sessionStorage.getItem('enrollmentToken');
+
         if (token) {
             headers['Authorization'] = `Bearer ${token}`;
-        }
-
-        const sessionId = sessionStorage.getItem('sessionId');
-        if (sessionId) {
+        } else if (sessionId) {
             headers['x-session-id'] = sessionId;
-        }
-
-        const enrollmentToken = sessionStorage.getItem('enrollmentToken');
-        if (enrollmentToken) {
+        } else if (enrollmentToken) {
             headers['x-enrollment-token'] = enrollmentToken;
         }
     }

@@ -70,7 +70,7 @@ describe('Phase 3I.2 - End-to-End Security Validation', () => {
         jest.restoreAllMocks();
     });
 
-    const createEvidence = (modality: 'FACE'|'VOICE', pass: boolean, conf: number, isSpoofed = false): NormalizedEvidence => ({
+    const createEvidence = (modality: 'FACE' | 'VOICE', pass: boolean, conf: number, isSpoofed = false): NormalizedEvidence => ({
         source: 'test', category: 'HUMAN', modality, status: pass ? 'PASS' : 'FAIL',
         confidence: conf, isContradictory: !pass, isSpoofed, quality: 100,
         timestamp: new Date().toISOString(), expiresAt: new Date(Date.now() + 60000).toISOString(), modelVersion: '1.0'
@@ -79,7 +79,7 @@ describe('Phase 3I.2 - End-to-End Security Validation', () => {
     const runScenario = async (scenarioId: string, description: string, setupFn: () => Promise<NormalizedEvidence[]>, testFn: (evidence: NormalizedEvidence[], spies: any) => Promise<void>) => {
         console.log(`\n--- SCENARIO ${scenarioId}: ${description} ---`);
         const ev = await setupFn();
-        
+
         const calibrateSpy = jest.spyOn(EvidenceCalibrator, 'calibrate');
         const fusionSpy = jest.spyOn(FusionEngineService, 'evaluate');
         const riskSpy = jest.spyOn(RiskEngineService, 'evaluate');
@@ -89,7 +89,7 @@ describe('Phase 3I.2 - End-to-End Security Validation', () => {
         await testFn(ev, { calibrateSpy, fusionSpy, riskSpy, trustSpy, policySpy });
 
         const getRet = (spy: any) => spy.mock.results && spy.mock.results[0] ? spy.mock.results[0].value : undefined;
-        
+
         const logData = {
             scenarioId,
             calibrationCalled: calibrateSpy.mock.calls.length,
@@ -108,7 +108,7 @@ describe('Phase 3I.2 - End-to-End Security Validation', () => {
     };
 
     it('I-01 - Normal authenticated session', async () => {
-        await runScenario('I-01', 'Normal healthy auth', 
+        await runScenario('I-01', 'Normal healthy auth',
             async () => {
                 await setupSession('TRUSTED', 'ACTIVE');
                 return [createEvidence('FACE', true, 0.95), createEvidence('VOICE', true, 0.92)];
@@ -124,7 +124,7 @@ describe('Phase 3I.2 - End-to-End Security Validation', () => {
     });
 
     it('I-02 - Face degradation', async () => {
-        await runScenario('I-02', 'Face degradation', 
+        await runScenario('I-02', 'Face degradation',
             async () => {
                 await setupSession('TRUSTED', 'ACTIVE');
                 // Face 0.45 calibrates to 0.675, Voice 0.40 calibrates to 0.75
@@ -140,7 +140,7 @@ describe('Phase 3I.2 - End-to-End Security Validation', () => {
     });
 
     it('I-03 - Voice degradation', async () => {
-        await runScenario('I-03', 'Voice degradation (Regression)', 
+        await runScenario('I-03', 'Voice degradation (Regression)',
             async () => {
                 await setupSession('TRUSTED', 'ACTIVE');
                 return [createEvidence('VOICE', true, 0.42)]; // Calibrates to 0.7625
@@ -158,7 +158,7 @@ describe('Phase 3I.2 - End-to-End Security Validation', () => {
     });
 
     it('I-04 - Face + voice contradiction', async () => {
-        await runScenario('I-04', 'Face + voice contradiction', 
+        await runScenario('I-04', 'Face + voice contradiction',
             async () => {
                 await setupSession('TRUSTED', 'ACTIVE');
                 return [createEvidence('FACE', true, 0.9), createEvidence('VOICE', false, 0.1)];
@@ -173,7 +173,7 @@ describe('Phase 3I.2 - End-to-End Security Validation', () => {
     });
 
     it('I-05 - Repeated authentication failures', async () => {
-        await runScenario('I-05', 'Repeated authentication failures', 
+        await runScenario('I-05', 'Repeated authentication failures',
             async () => {
                 await setupSession('TRUSTED', 'ACTIVE');
                 return [createEvidence('FACE', false, 0.2)];
@@ -181,7 +181,7 @@ describe('Phase 3I.2 - End-to-End Security Validation', () => {
             async (evidence, spies) => {
                 let res: any;
                 let riskEvents: any[] = [];
-                for(let i=0; i<3; i++) {
+                for (let i = 0; i < 3; i++) {
                     res = await AdaptiveAuthenticationService.evaluateAuthenticationEvent(testUser.id, sessionId, 'CONTINUOUS', evidence, riskEvents);
                     riskEvents.push({ type: 'SECURITY_EVENT', severity: 40, timestamp: new Date(), description: 'Fail' });
                 }
@@ -193,7 +193,7 @@ describe('Phase 3I.2 - End-to-End Security Validation', () => {
     });
 
     it('I-06 - Risk escalation', async () => {
-        await runScenario('I-06', 'Risk escalation', 
+        await runScenario('I-06', 'Risk escalation',
             async () => {
                 await setupSession('TRUSTED', 'ACTIVE');
                 return [];
@@ -209,7 +209,7 @@ describe('Phase 3I.2 - End-to-End Security Validation', () => {
     });
 
     it('I-07 - Risk recovery', async () => {
-        await runScenario('I-07', 'Risk recovery', 
+        await runScenario('I-07', 'Risk recovery',
             async () => {
                 await setupSession('CHALLENGE', 'ACTIVE');
                 return [];
@@ -226,7 +226,7 @@ describe('Phase 3I.2 - End-to-End Security Validation', () => {
     });
 
     it('I-08 - TRUSTED to OBSERVE', async () => {
-        await runScenario('I-08', 'TRUSTED -> OBSERVE', 
+        await runScenario('I-08', 'TRUSTED -> OBSERVE',
             async () => {
                 await setupSession('TRUSTED', 'ACTIVE');
                 return [createEvidence('FACE', true, 0.60)]; // Raw 0.60 calibrates to 0.80 -> MEDIUM assurance -> OBSERVE
@@ -240,7 +240,7 @@ describe('Phase 3I.2 - End-to-End Security Validation', () => {
     });
 
     it('I-09 - OBSERVE to CHALLENGE', async () => {
-        await runScenario('I-09', 'OBSERVE -> CHALLENGE', 
+        await runScenario('I-09', 'OBSERVE -> CHALLENGE',
             async () => {
                 await setupSession('OBSERVE', 'ACTIVE');
                 return [createEvidence('FACE', true, 0.45)]; // Raw 0.45 calibrates to 0.675 -> LOW assurance -> CHALLENGE
@@ -255,7 +255,7 @@ describe('Phase 3I.2 - End-to-End Security Validation', () => {
     });
 
     it('I-10 - CHALLENGE to RESTRICTED', async () => {
-        await runScenario('I-10', 'CHALLENGE -> RESTRICTED', 
+        await runScenario('I-10', 'CHALLENGE -> RESTRICTED',
             async () => {
                 await setupSession('CHALLENGE', 'ACTIVE');
                 return [createEvidence('FACE', false, 0.1, true)]; // Spoofing forces RESTRICTED
@@ -270,7 +270,7 @@ describe('Phase 3I.2 - End-to-End Security Validation', () => {
     });
 
     it('I-11 - RESTRICTED to LOCKED', async () => {
-        await runScenario('I-11', 'RESTRICTED -> LOCKED', 
+        await runScenario('I-11', 'RESTRICTED -> LOCKED',
             async () => {
                 await setupSession('RESTRICTED', 'ACTIVE');
                 return [createEvidence('FACE', false, 0.1, true)]; // Another spoof from RESTRICTED might lock? Or critical risk locks.
@@ -290,7 +290,7 @@ describe('Phase 3I.2 - End-to-End Security Validation', () => {
     });
 
     it('I-12 - Recovery after successful challenge', async () => {
-        await runScenario('I-12', 'Recovery after successful challenge', 
+        await runScenario('I-12', 'Recovery after successful challenge',
             async () => {
                 await setupSession('CHALLENGE', 'ACTIVE');
                 return [createEvidence('FACE', true, 0.95), createEvidence('VOICE', true, 0.95)];
@@ -304,7 +304,7 @@ describe('Phase 3I.2 - End-to-End Security Validation', () => {
     });
 
     it('I-13 - Policy restriction enforcement', async () => {
-        await runScenario('I-13', 'Policy restriction enforcement', 
+        await runScenario('I-13', 'Policy restriction enforcement',
             async () => {
                 await setupSession('RESTRICTED', 'ACTIVE');
                 return [];
@@ -320,7 +320,7 @@ describe('Phase 3I.2 - End-to-End Security Validation', () => {
         await setupSession('TRUSTED', 'ACTIVE');
         // Update DB to expire session in past
         await prisma.authSession.update({ where: { id: sessionId }, data: { expiresAt: new Date(Date.now() - 1000) } });
-        
+
         const res = await request(app).get('/api/auth/session-status').set('Authorization', `Bearer ${validToken}`);
         expect(res.status).toBe(200);
         expect(res.body.status).toBe('TERMINATED');
@@ -330,13 +330,13 @@ describe('Phase 3I.2 - End-to-End Security Validation', () => {
         await setupSession('TRUSTED', 'ACTIVE');
         const logoutRes = await request(app).post('/api/auth/logout').set('Authorization', `Bearer ${validToken}`);
         expect(logoutRes.status).toBe(200);
-        
+
         const res = await request(app).get('/api/auth/me').set('Authorization', `Bearer ${validToken}`);
         expect(res.status).toBe(403);
     });
 
     it('I-16 - AI unavailable', async () => {
-        await runScenario('I-16', 'AI Unavailable', 
+        await runScenario('I-16', 'AI Unavailable',
             async () => {
                 await setupSession('TRUSTED', 'ACTIVE');
                 aiMockEnabled = false;
@@ -350,7 +350,7 @@ describe('Phase 3I.2 - End-to-End Security Validation', () => {
     });
 
     it('I-17 - AI timeout', async () => {
-        await runScenario('I-17', 'AI Timeout', 
+        await runScenario('I-17', 'AI Timeout',
             async () => {
                 await setupSession('TRUSTED', 'ACTIVE');
                 aiMockEnabled = true;
@@ -365,7 +365,7 @@ describe('Phase 3I.2 - End-to-End Security Validation', () => {
     });
 
     it('I-18 - AI malformed output', async () => {
-        await runScenario('I-18', 'AI Malformed Output', 
+        await runScenario('I-18', 'AI Malformed Output',
             async () => {
                 await setupSession('TRUSTED', 'ACTIVE');
                 aiMockEnabled = true;
@@ -381,7 +381,7 @@ describe('Phase 3I.2 - End-to-End Security Validation', () => {
     });
 
     it('I-19 - Rapid security-event sequence', async () => {
-        await runScenario('I-19', 'Rapid event sequence', 
+        await runScenario('I-19', 'Rapid event sequence',
             async () => {
                 await setupSession('TRUSTED', 'ACTIVE');
                 return [];
@@ -390,7 +390,7 @@ describe('Phase 3I.2 - End-to-End Security Validation', () => {
                 // Test race and state accumulation
                 let riskEvents: any[] = [];
                 let res: any;
-                for(let i=0; i<3; i++) {
+                for (let i = 0; i < 3; i++) {
                     riskEvents.push({ type: 'SECURITY_EVENT', severity: 20, timestamp: new Date(), description: 'Spam' });
                     res = await AdaptiveAuthenticationService.evaluateAuthenticationEvent(testUser.id, sessionId, 'CONTINUOUS', [], riskEvents);
                 }
@@ -405,7 +405,7 @@ describe('Phase 3I.2 - End-to-End Security Validation', () => {
         await setupSession('TRUSTED', 'ACTIVE');
         const sessionA = sessionId;
         const userA = testUser.id;
-        
+
         await setupSession('TRUSTED', 'ACTIVE');
         const sessionB = sessionId;
         const userB = testUser.id;
@@ -416,7 +416,7 @@ describe('Phase 3I.2 - End-to-End Security Validation', () => {
 
         // A should remain TRUSTED
         const resA = await AdaptiveAuthenticationService.evaluateAuthenticationEvent(userA, sessionA, 'CONTINUOUS', [], []);
-        
+
         // Let's verify DB state of session A
         const sA = await prisma.authSession.findUnique({ where: { id: sessionA } });
         expect(sA?.trustState).toBe('TRUSTED');

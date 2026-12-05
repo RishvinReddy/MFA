@@ -43,4 +43,14 @@ describe('fuzzyPhraseMatch', () => {
         expect(fuzzyPhraseMatch(target, 'voice confirms who am grants access')).toBe(true); // 3 deletions (my, i, and)
         expect(fuzzyPhraseMatch(target, 'this is totally wrong')).toBe(false);
     });
+
+    it('should handle Whisper digit, homophone, and minor spelling variants without accepting wrong phrases', () => {
+        expect(fuzzyPhraseMatch('crystal portal four', 'Crystal portal 4.')).toBe(true);
+        expect(fuzzyPhraseMatch('crystal portal four', 'crystal portal for')).toBe(true);
+        expect(fuzzyPhraseMatch('silver summit two', 'Silver summit 2')).toBe(true);
+        expect(fuzzyPhraseMatch('silent harbor nine', 'Silent harbour 9!')).toBe(true);
+        expect(fuzzyPhraseMatch('open the vault', 'open the fault')).toBe(true);
+        expect(fuzzyPhraseMatch('crystal portal four', 'silver summit two')).toBe(false);
+        expect(fuzzyPhraseMatch('verify voice now', 'hello world')).toBe(false);
+    });
 });

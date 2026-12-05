@@ -37,6 +37,7 @@ export class FusionEngineService {
         let spoofDetected = false;
         let contradictionDetected = false;
         let insufficientLiveness = false;
+        let weakHumanModalityDetected = false;
         let hasHumanEvidence = false;
         let hasActiveHumanEvidence = false; // Fresh and usable
 
@@ -46,6 +47,21 @@ export class FusionEngineService {
             const weight = this.getWeightForModality(modality, config);
 
             if (isHuman) hasHumanEvidence = true;
+
+            if (
+                typeof evidence.confidence !== 'number' ||
+                !Number.isFinite(evidence.confidence) ||
+                evidence.confidence < 0 ||
+                evidence.confidence > 1 ||
+                typeof evidence.quality !== 'number' ||
+                !Number.isFinite(evidence.quality) ||
+                evidence.quality < 0 ||
+                evidence.quality > 100
+            ) {
+                evidenceRejected.push({ modality, reason: 'Malformed or out-of-range biometric score metrics' });
+                warnings.push(`INVALID_METRICS: ${modality} confidence or quality out of valid range`);
+                continue;
+            }
 
             if (evidence.isSpoofed) {
                 spoofDetected = true;
@@ -111,6 +127,12 @@ export class FusionEngineService {
             const expiresAtMs = new Date(evidence.expiresAt).getTime();
             const timestampMs = new Date(evidence.timestamp).getTime();
 
+            if (!Number.isFinite(expiresAtMs) || !Number.isFinite(timestampMs) || expiresAtMs <= timestampMs) {
+                evidenceRejected.push({ modality, reason: 'Malformed or invalid evidence validity window' });
+                warnings.push(`INVALID_WINDOW: ${modality} has invalid timestamp/expiresAt window.`);
+                continue;
+            }
+
             if (timestampMs > now) {
                 evidenceRejected.push({ modality, reason: 'Evidence timestamp is in the future (INVALID)' });
                 warnings.push(`INVALID_TIMESTAMP: ${modality} timestamp ${evidence.timestamp} is in the future.`);
@@ -135,6 +157,10 @@ export class FusionEngineService {
 
             if (isHuman) {
                 hasActiveHumanEvidence = true;
+                if (calibratedConfidence < config.confidenceThresholds.medium) {
+                    weakHumanModalityDetected = true;
+                    warnings.push(`WEAK_MODALITY: ${modality} calibrated confidence (${calibratedConfidence.toFixed(2)}) below ${config.confidenceThresholds.medium}`);
+                }
                 humanNumerator += contribution * calibratedConfidence;
                 humanDenominator += contribution;
             } else {
@@ -180,7 +206,7 @@ export class FusionEngineService {
             // drops below 0.20 (less than a borderline fresh face frame), we reject it.
             decision = 'INSUFFICIENT_EVIDENCE';
             identityConfidence = 0.0;
-        } else if (humanConfidence < config.confidenceThresholds.medium) {
+        } else if (humanConfidence < config.confidenceThresholds.medium || weakHumanModalityDetected) {
             decision = 'LOW_CONFIDENCE';
         } else {
             decision = 'MATCH';

@@ -33,6 +33,7 @@ export const VOICE_CHALLENGE_PHRASES = [
 
 export interface VoiceVerificationResult {
     status: 'PASSED' | 'FAILED' | 'ERROR';
+    lockout?: boolean;
     checks: {
         microphoneReady:  boolean;
         speechDetected:   boolean;
@@ -145,7 +146,8 @@ export const voiceVerificationService = {
         audioChunks: Blob[],
         enrollmentToken?: string,
         challengeId?: string,
-        nonce?: string
+        nonce?: string,
+        consentAccepted: boolean = true
     ): Promise<{ success: boolean; sample?: string; error?: string }> {
         let audioBlob: Blob;
         try {
@@ -160,13 +162,17 @@ export const voiceVerificationService = {
         try {
             const formData = new FormData();
             formData.append('voice', audioBlob, 'voice_sample.wav');
+            formData.append('consentAccepted', String(consentAccepted));
             if (challengeId) formData.append('challengeId', challengeId);
             if (nonce) formData.append('nonce', nonce);
 
             const token = sessionStorage.getItem("accessToken");
-            const headers: any = {};
-            if (token) headers["Authorization"] = `Bearer ${token}`;
-            if (enrollmentToken) headers["x-enrollment-token"] = enrollmentToken;
+            const headers: Record<string, string> = {};
+            if (enrollmentToken) {
+                headers["x-enrollment-token"] = enrollmentToken;
+            } else if (token) {
+                headers["Authorization"] = `Bearer ${token}`;
+            }
 
             const res = await fetch(`http://localhost:8080/api/biometric/validate-voice-sample`, {
                 method: 'POST',
@@ -192,18 +198,22 @@ export const voiceVerificationService = {
     async finalizeEnrollment(
         profileId: string,
         samples: string[],
-        enrollmentToken?: string
+        enrollmentToken?: string,
+        consentAccepted: boolean = true
     ): Promise<{ success: boolean; error?: string; outlierIndex?: number }> {
         try {
             const token = sessionStorage.getItem("accessToken");
-            const headers: any = { 'Content-Type': 'application/json' };
-            if (token) headers["Authorization"] = `Bearer ${token}`;
-            if (enrollmentToken) headers["x-enrollment-token"] = enrollmentToken;
+            const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+            if (enrollmentToken) {
+                headers["x-enrollment-token"] = enrollmentToken;
+            } else if (token) {
+                headers["Authorization"] = `Bearer ${token}`;
+            }
 
             const res = await fetch(`http://localhost:8080/api/biometric/finalize-voice-enrollment`, {
                 method: 'POST',
                 headers,
-                body: JSON.stringify({ samples })
+                body: JSON.stringify({ samples, consentAccepted })
             });
 
             const data = await res.json();
@@ -313,12 +323,14 @@ export const voiceVerificationService = {
 
             if (!res.ok) {
                 const err = await res.json().catch(() => ({ detail: 'Unknown error' }));
+                const isLockout = Boolean(err.lockout || res.status === 403 && String(err.message || '').toLowerCase().includes('locked'));
                 return {
                     status: 'FAILED',
+                    lockout: isLockout,
                     checks: {
                         microphoneReady: true,
                         speechDetected:  true,
-                        qualityPassed:   false,
+                        qualityPassed:   isLockout,
                         speakerMatch:    false,
                         failureReason:   err.message || err.detail || `Node backend returned error ${res.status}`
                     },
@@ -330,17 +342,36 @@ export const voiceVerificationService = {
 
             const result = await res.json();
             const passed = result.success === true;
+            const voiceEv = Array.isArray(result.evidences)
+                ? result.evidences.find((e: any) => e.modality === 'VOICE') || result.evidences[0]
+                : null;
+            const backendReason: string = voiceEv?.metadata?.reason || result.message || '';
+            const lowerReason = backendReason.toLowerCase();
+            const speechDetected = !(
+                lowerReason.includes('voice_silent') ||
+                lowerReason.includes('no speech detected') ||
+                lowerReason.includes('too low')
+            );
+            const qualityPassed = passed || (
+                voiceEv?.status !== 'INSUFFICIENT_DATA' &&
+                speechDetected &&
+                !lowerReason.includes('too_short') &&
+                !lowerReason.includes('clipped') &&
+                !lowerReason.includes('low_speech_ratio') &&
+                !lowerReason.includes('phrase mismatch')
+            );
 
             return {
                 status: passed ? 'PASSED' : 'FAILED',
+                lockout: Boolean(result.lockout),
                 checks: {
                     microphoneReady: true,
-                    speechDetected:  true,
-                    qualityPassed:   true,
+                    speechDetected,
+                    qualityPassed,
                     speakerMatch:    passed,
                     failureReason:   passed
                         ? undefined
-                        : 'Speaker identity could not be verified against the enrolled reference. Ensure you are speaking clearly in a quiet environment.'
+                        : (backendReason || 'Speaker identity could not be verified against the enrolled reference. Ensure you are speaking clearly in a quiet environment.')
                 },
                 modelVersion: MODEL_VERSION,
                 evidenceId,

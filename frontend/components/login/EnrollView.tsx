@@ -77,7 +77,9 @@ export const EnrollView: React.FC<EnrollViewProps> = ({
         setUserEmail(data.email);
         setFullName(data.fullName);
         
-        // Ensure API client can pick it up for subsequent requests
+        // Ensure clean enrollment context without stale login/access tokens
+        sessionStorage.removeItem('sessionId');
+        sessionStorage.removeItem('accessToken');
         sessionStorage.setItem('userId', data.userId);
         sessionStorage.setItem('enrollmentToken', data.enrollmentToken);
         
@@ -100,6 +102,7 @@ export const EnrollView: React.FC<EnrollViewProps> = ({
 
     // Step 4 Success Handler (MFA)
     const handleMfaSuccess = () => {
+        sessionStorage.removeItem('enrollmentToken');
         setCompletedSteps(['IDENTITY', 'FACE', 'VOICE', 'MFA']);
         setStep('COMPLETE');
 

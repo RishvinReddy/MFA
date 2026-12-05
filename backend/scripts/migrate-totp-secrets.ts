@@ -1,6 +1,7 @@
 import dotenv from 'dotenv';
 dotenv.config();
 
+import crypto from 'crypto';
 import prisma from '../src/prisma';
 import { CryptoService } from '../src/services/crypto.service';
 
@@ -49,7 +50,11 @@ export async function migrateTotpSecrets(targetPrisma = prisma): Promise<{
                 migrated++;
             }
 
-            const updated = await targetPrisma.totpSecret.findUnique({ where: { id: rec.id } });
+            const updatedRows = (await targetPrisma.$queryRawUnsafe(
+                `SELECT secretCiphertext FROM "TotpSecret" WHERE "id" = ?`,
+                rec.id
+            )) as Array<{ secretCiphertext: string | null }>;
+            const updated = updatedRows[0];
             if (!updated?.secretCiphertext) {
                 throw new Error(`TOTP migration verification failed: missing secretCiphertext for record ${rec.id}`);
             }
@@ -60,8 +65,13 @@ export async function migrateTotpSecrets(targetPrisma = prisma): Promise<{
             verified++;
         }
     } else {
-        const records = await targetPrisma.totpSecret.findMany();
+        const records = (await targetPrisma.$queryRawUnsafe(
+            `SELECT id, secretCiphertext FROM "TotpSecret"`
+        )) as Array<{ id: string; secretCiphertext: string | null }>;
         for (const rec of records) {
+            if (!rec.secretCiphertext) {
+                throw new Error(`TOTP verification failed: missing secretCiphertext for record ${rec.id}`);
+            }
             const decrypted = CryptoService.decryptTotpSecret(rec.secretCiphertext);
             if (!decrypted) {
                 throw new Error(`TOTP verification failed: empty secret for record ${rec.id}`);
@@ -80,22 +90,25 @@ export async function migrateTotpSecrets(targetPrisma = prisma): Promise<{
 
         for (const user of usersWithLegacyEnc) {
             if (!user.mfaSecretEnc) continue;
-            const existingTotp = await targetPrisma.totpSecret.findUnique({ where: { userId: user.id } });
-            if (!existingTotp) {
+            const existingRows = (await targetPrisma.$queryRawUnsafe(
+                `SELECT id FROM "TotpSecret" WHERE "userId" = ?`,
+                user.id
+            )) as Array<{ id: string }>;
+            if (existingRows.length === 0) {
                 if (!user.mfaSecretEnc.startsWith('v1:gcm:') && !user.mfaSecretEnc.startsWith('v2:gcm:')) {
                     skippedMalformedLegacy++;
                     continue;
                 }
                 const plain = CryptoService.decryptSecret(user.mfaSecretEnc, 'biometric');
                 const ciphertext = CryptoService.encryptTotpSecret(plain, 1);
-                const created = await targetPrisma.totpSecret.create({
-                    data: {
-                        userId: user.id,
-                        secretCiphertext: ciphertext,
-                        keyVersion: 1,
-                    },
-                });
-                const roundTrip = CryptoService.decryptTotpSecret(created.secretCiphertext);
+                const newId = crypto.randomUUID();
+                await targetPrisma.$executeRawUnsafe(
+                    `INSERT INTO "TotpSecret" ("id", "userId", "secretCiphertext", "keyVersion") VALUES (?, ?, ?, 1)`,
+                    newId,
+                    user.id,
+                    ciphertext
+                );
+                const roundTrip = CryptoService.decryptTotpSecret(ciphertext);
                 if (!CryptoService.constantTimeEqual(roundTrip, plain)) {
                     throw new Error(`TOTP backfill verification failed for user ${user.id}`);
                 }

@@ -7,7 +7,7 @@ import { AISecurityEvidence, aiEventCoordinator } from './ai';
 import prisma from '../prisma';
 
 export class AdaptiveAuthenticationService {
-    
+
     /**
      * The master orchestrator loop.
      * Called whenever a new piece of evidence is presented or when an initial login occurs.
@@ -19,12 +19,12 @@ export class AdaptiveAuthenticationService {
         newEvidence: NormalizedEvidence[],
         riskEvents: RiskEvent[]
     ): Promise<PolicyDecision> {
-        
+
         // 1. Fetch Session & Existing State
         const session = await prisma.authSession.findUnique({
             where: { id: sessionId }
         });
-        
+
         if (!session) {
             throw new Error('Session not found');
         }
@@ -42,14 +42,11 @@ export class AdaptiveAuthenticationService {
         if (user?.biometricProfile?.voiceTemplate) availableFactors.push('VOICE');
 
         // 3. Evaluate Fusion (Identity Confidence) if not INITIAL_LOGIN
+        // Never overwrite missing evidence to MATCH / confidence=1.0
+        const hasSubmittedEvidence = newEvidence.length > 0;
         let fusionResult: any = null;
         if (stage !== 'INITIAL_LOGIN') {
             fusionResult = await FusionEngineService.evaluate(newEvidence);
-            if (stage === 'CONTINUOUS' && newEvidence.length === 0 && session.status === 'ACTIVE') {
-                fusionResult.identityConfidence = 1.0;
-                fusionResult.assuranceLevel = 'HIGH';
-                fusionResult.decision = 'MATCH';
-            }
 
             if (fusionResult.decision === 'SPOOF_DETECTED') {
                 riskEvents.push({
@@ -83,9 +80,30 @@ export class AdaptiveAuthenticationService {
                 failedFactors: [],
                 availableFactors,
                 authenticationStage: stage,
-                sessionState: session.status
+                sessionState: session.status,
+                hasSubmittedEvidence: false,
             };
             policyDecision = PolicyEngineService.evaluate(context);
+        } else if (stage === 'CONTINUOUS' && session.status === 'ACTIVE' && !hasSubmittedEvidence) {
+            // Passive continuous heartbeat without fresh biometric evidence:
+            // preserve prior trust state unless risk shifts state, and never fabricate synthetic MATCH.
+            const context: PolicyContext = {
+                trustState: previousTrustState,
+                riskLevel: riskResult.level,
+                completedFactors: [],
+                failedFactors: [],
+                availableFactors,
+                authenticationStage: stage,
+                sessionState: session.status,
+                fusionDecision: fusionResult.decision,
+                hasSubmittedEvidence: false,
+            };
+            policyDecision = PolicyEngineService.evaluate(context);
+            trustResult = { state: previousTrustState };
+            if (policyDecision.nextSessionState === 'LOCKED') trustResult.state = 'LOCKED';
+            else if (policyDecision.nextSessionState === 'RESTRICTED') trustResult.state = 'RESTRICTED';
+            else if (policyDecision.nextSessionState === 'STEP_UP_REQUIRED') trustResult.state = 'CHALLENGE';
+            else if (policyDecision.continuousState === 'ELEVATED_RISK') trustResult.state = 'OBSERVE';
         } else {
             // 5. Evaluate Trust
             trustResult = await TrustEngineService.evaluate({
@@ -105,6 +123,9 @@ export class AdaptiveAuthenticationService {
                 if (!completed.includes('VOICE')) completed.push('VOICE');
             }
             const failed = fusionResult.evidenceRejected.map((e: any) => e.modality);
+            const onlyOperationalInsufficient =
+                hasSubmittedEvidence &&
+                newEvidence.every((e) => (e.status === 'INSUFFICIENT_DATA' || e.status === 'UNAVAILABLE') && !e.isSpoofed && !e.isContradictory);
 
             // 6. Evaluate Policy
             const context: PolicyContext = {
@@ -115,9 +136,11 @@ export class AdaptiveAuthenticationService {
                 availableFactors,
                 authenticationStage: stage,
                 sessionState: session.status,
-                fusionDecision: fusionResult.decision
+                fusionDecision: fusionResult.decision,
+                hasSubmittedEvidence,
+                onlyOperationalInsufficient,
             };
-            
+
             policyDecision = PolicyEngineService.evaluate(context);
         }
 
@@ -130,41 +153,66 @@ export class AdaptiveAuthenticationService {
         while (!updateSuccess && retries > 0) {
             let targetStatus = finalPolicyDecision.nextSessionState;
             let targetTrust = trustResult?.state;
+            let targetContinuous = finalPolicyDecision.continuousState ||
+                (targetStatus === 'LOCKED' ? 'REVOKED' : targetStatus === 'RESTRICTED' ? 'RESTRICTED' : targetStatus === 'STEP_UP_REQUIRED' ? 'STEP_UP_REQUIRED' : 'NORMAL');
 
             // ENFORCE MONOTONIC SECURITY BOUNDARIES
             if (currentSessionSnapshot.status === 'LOCKED') {
                 targetStatus = 'LOCKED';
                 targetTrust = 'LOCKED';
+                targetContinuous = 'REVOKED';
                 finalPolicyDecision.action = 'LOCK';
                 finalPolicyDecision.nextSessionState = 'LOCKED';
+                finalPolicyDecision.continuousState = 'REVOKED';
             } else if (currentSessionSnapshot.status === 'RESTRICTED' && targetStatus === 'ACTIVE') {
                 // Background heartbeats cannot recover a RESTRICTED session to ACTIVE
                 targetStatus = 'RESTRICTED';
                 targetTrust = 'RESTRICTED';
+                targetContinuous = 'RESTRICTED';
                 finalPolicyDecision.action = 'REQUIRE_MFA';
                 finalPolicyDecision.nextSessionState = 'RESTRICTED';
+                finalPolicyDecision.continuousState = 'RESTRICTED';
             }
 
             // If no state change is needed after enforcing monotonicity, we are done
-            if (currentSessionSnapshot.status === targetStatus && currentSessionSnapshot.trustState === targetTrust) {
+            if (
+                currentSessionSnapshot.status === targetStatus &&
+                currentSessionSnapshot.trustState === targetTrust &&
+                (currentSessionSnapshot as any).continuousState === targetContinuous
+            ) {
                 updateSuccess = true;
                 break;
             }
 
             // Attempt OCC Update
             const updateResult = await prisma.authSession.updateMany({
-                where: { 
+                where: {
                     id: sessionId,
-                    updatedAt: currentSessionSnapshot.updatedAt 
+                    updatedAt: currentSessionSnapshot.updatedAt
                 },
-                data: { 
+                data: {
                     status: targetStatus,
-                    trustState: targetTrust
+                    trustState: targetTrust,
+                    continuousState: targetContinuous,
                 }
             });
 
             if (updateResult.count === 1) {
                 updateSuccess = true;
+                if ((currentSessionSnapshot as any).continuousState !== targetContinuous && (prisma as any).auditLog?.create) {
+                    await prisma.auditLog.create({
+                        data: {
+                            userId,
+                            action: 'CONTINUOUS_STATE_TRANSITION',
+                            metadata: {
+                                sessionId,
+                                previousContinuousState: (currentSessionSnapshot as any).continuousState || 'NORMAL',
+                                nextContinuousState: targetContinuous,
+                                reason: finalPolicyDecision.reason,
+                            },
+                        },
+                    }).catch(() => { });
+                }
             } else {
                 // OCC Conflict (Lost Update Prevented!)
                 const latestSession = await prisma.authSession.findUnique({ where: { id: sessionId } });
@@ -213,7 +261,7 @@ export class AdaptiveAuthenticationService {
             triggerEvent,
             timestamp: new Date().toISOString()
         };
-        
+
         // Fire and forget (do not await). Coordinator handles deduplication, caching, and dispatch
         try {
             aiEventCoordinator.analyzeEvent(evidence);

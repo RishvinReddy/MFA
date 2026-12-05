@@ -44,9 +44,13 @@ function buildAuthHeaders(extra: Record<string, string> = {}): Record<string, st
     const token = sessionStorage.getItem('accessToken');
     const sessionId = sessionStorage.getItem('sessionId');
     const enrollmentToken = sessionStorage.getItem('enrollmentToken');
-    if (token) headers['Authorization'] = `Bearer ${token}`;
-    if (sessionId) headers['x-session-id'] = sessionId;
-    if (enrollmentToken) headers['x-enrollment-token'] = enrollmentToken;
+    if (token) {
+        headers['Authorization'] = `Bearer ${token}`;
+    } else if (sessionId) {
+        headers['x-session-id'] = sessionId;
+    } else if (enrollmentToken) {
+        headers['x-enrollment-token'] = enrollmentToken;
+    }
     return headers;
 }
 
@@ -361,7 +365,8 @@ export const faceVerificationService = {
         precomputedSamples?: { step: string; blob: Blob; quality: number; timestamp: number; embedding?: number[] }[],
         enrollmentToken?: string,
         challengeId?: string,
-        nonce?: string
+        nonce?: string,
+        consentAccepted: boolean = true
     ): Promise<EnrollmentCeremonyResult> {
         const items = precomputedSamples && precomputedSamples.length > 0
             ? precomputedSamples
@@ -370,6 +375,9 @@ export const faceVerificationService = {
         if (items.length === 0) {
             return { success: false, samplesProcessed: 0, error: '[INSUFFICIENT_SAMPLES] No poses captured.' };
         }
+        if (!consentAccepted) {
+            return { success: false, samplesProcessed: 0, error: '[CONSENT_REQUIRED] Explicit biometric consent is required.' };
+        }
 
         try {
             const formData = new FormData();
@@ -377,6 +385,7 @@ export const faceVerificationService = {
             payloadItems.forEach((item, idx) => {
                 formData.append('face', item.blob, `face_${idx}.jpg`);
             });
+            formData.append('consentAccepted', String(consentAccepted));
 
             if (challengeId && nonce) {
                 formData.append('challengeId', challengeId);
@@ -384,9 +393,12 @@ export const faceVerificationService = {
             }
 
             const token = sessionStorage.getItem('accessToken');
-            const headers: any = {};
-            if (token) headers['Authorization'] = `Bearer ${token}`;
-            if (enrollmentToken) headers['x-enrollment-token'] = enrollmentToken;
+            const headers: Record<string, string> = {};
+            if (enrollmentToken) {
+                headers['x-enrollment-token'] = enrollmentToken;
+            } else if (token) {
+                headers['Authorization'] = `Bearer ${token}`;
+            }
 
             const res = await fetch(`${BACKEND_BASE_URL}/api/biometric/register`, {
                 method: 'POST',

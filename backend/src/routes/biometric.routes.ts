@@ -4,6 +4,9 @@ import {
     registerBiometric,
     verifyBiometric,
     revokeBiometric,
+    deleteBiometricData,
+    getBiometricConsent,
+    updateBiometricConsent,
     getBiometricStats,
     validateVoiceSample,
     finalizeVoiceEnrollment,
@@ -17,6 +20,8 @@ import {
     requireAdministrator,
     requireActiveSessionOrEnrollmentToken,
     requireAuthenticatedContext,
+    requireRecentAuthentication,
+    loginLimiter,
 } from '../middleware';
 
 const router = express.Router();
@@ -29,6 +34,8 @@ const upload = multer({
 });
 
 router.get('/health', getBiometricHealth);
+router.get('/consent', requireActiveSessionOrEnrollmentToken, getBiometricConsent);
+router.put('/consent', requireActiveSessionOrEnrollmentToken, updateBiometricConsent);
 
 router.post(
     '/analyze-frame',
@@ -47,6 +54,7 @@ router.post(
 router.post(
     '/register',
     requireActiveSessionOrEnrollmentToken,
+    loginLimiter,
     upload.fields([{ name: 'face', maxCount: 30 }, { name: 'voice', maxCount: 1 }]),
     registerBiometric
 );
@@ -67,11 +75,13 @@ router.post(
 router.post(
     '/verify',
     requireChallengeSession,
+    loginLimiter,
     upload.fields([{ name: 'face', maxCount: 30 }, { name: 'voice', maxCount: 1 }]),
     verifyBiometric
 );
 
-router.post('/revoke', requireActiveSession, revokeBiometric);
+router.post('/revoke', requireActiveSession, requireRecentAuthentication(900), revokeBiometric);
+router.delete('/profile', requireActiveSession, requireRecentAuthentication(900), deleteBiometricData);
 
 // Admin only route for analytics
 router.get('/stats', requireActiveSession, requireAdministrator, getBiometricStats);

@@ -53,6 +53,7 @@ export const VoiceScanner: React.FC<VoiceScannerProps> = ({ userId, onComplete, 
 
     // ── Determine Mode: Registration vs Login ────────────────────────────────
     useEffect(() => {
+        let cancelled = false;
         if (mode === 'REGISTRATION') {
             // We are in REGISTRATION mode. The user is not enrolled yet.
             setIsEnrolled(false);
@@ -62,12 +63,23 @@ export const VoiceScanner: React.FC<VoiceScannerProps> = ({ userId, onComplete, 
             // We are in LOGIN mode. The backend is authoritative, so assume enrolled.
             setIsEnrolled(true);
             setShowEnrollment(false);
-            pickChallenge().then(() => {
+            voiceVerificationService.fetchChallenge(mode).then((ch) => {
+                if (cancelled) return;
+                setChallengePhrase(ch.phrase);
+                setChallengeId(ch.challengeId);
+                setChallengeNonce(ch.nonce);
                 setPhase('PROMPT');
                 setChecklist(prev => ({ ...prev, micReady: true }));
+            }).catch((e) => {
+                if (cancelled) return;
+                console.error("Failed to fetch voice challenge", e);
+                setChallengePhrase("Connection error. Try again.");
             });
         }
-        return () => cleanupRecorder();
+        return () => {
+            cancelled = true;
+            cleanupRecorder();
+        };
     }, [userId, mode]);
 
     const pickChallenge = async () => {
@@ -450,15 +462,17 @@ export const VoiceScanner: React.FC<VoiceScannerProps> = ({ userId, onComplete, 
                                 <p className="text-xs font-mono text-red-800 leading-relaxed">
                                     {result.checks.failureReason || 'Speaker identity could not be verified.'}
                                 </p>
-                                <button
-                                    id="btn-voice-retry"
-                                    type="button"
-                                    onClick={handleRetry}
-                                    className="w-full py-2.5 bg-violet-600 hover:bg-violet-500 text-white font-extrabold rounded-xl text-xs transition-colors flex items-center justify-center space-x-1.5 shadow-sm"
-                                >
-                                    <RefreshCw className="w-3.5 h-3.5" />
-                                    <span>Retry with New Phrase</span>
-                                </button>
+                                {!result.lockout && (
+                                    <button
+                                        id="btn-voice-retry"
+                                        type="button"
+                                        onClick={handleRetry}
+                                        className="w-full py-2.5 bg-violet-600 hover:bg-violet-500 text-white font-extrabold rounded-xl text-xs transition-colors flex items-center justify-center space-x-1.5 shadow-sm"
+                                    >
+                                        <RefreshCw className="w-3.5 h-3.5" />
+                                        <span>Retry with New Phrase</span>
+                                    </button>
+                                )}
                             </div>
                         )}
 

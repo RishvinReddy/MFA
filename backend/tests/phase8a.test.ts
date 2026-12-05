@@ -57,9 +57,11 @@ async function runPhase8aTests() {
         return { session, token, chal };
     };
 
-    // Create dummy face file for multer upload
+    // Create dummy face file for multer upload (valid JPEG magic bytes >= 64 bytes)
     const dummyFilePath = path.join(__dirname, 'temp_face.jpg');
-    fs.writeFileSync(dummyFilePath, 'dummy jpeg data');
+    const dummyJpgBuf = Buffer.alloc(256, 0x11);
+    Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]).copy(dummyJpgBuf, 0);
+    fs.writeFileSync(dummyFilePath, dummyJpgBuf);
 
     // 1. Missing authenticated identity / session
     await run("1. Missing x-session-id header rejected with 401", async () => {

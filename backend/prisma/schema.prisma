@@ -45,6 +45,7 @@ model User {
   webauthnChallenges WebAuthnChallenge[]
   emailOtpChallenges EmailOtpChallenge[]
   trustedDevices     TrustedDevice[]
+  biometricConsent   BiometricConsent?
 }
 
 model EnrollmentToken {
@@ -198,6 +199,7 @@ model AuthSession {
   lastActivityAt     DateTime?
   idleTimeoutSeconds Int       @default(1800)
   revokedReason      String?
+  continuousState    String    @default("NORMAL")
   
   createdAt          DateTime  @default(now())
   updatedAt          DateTime  @updatedAt
@@ -239,20 +241,41 @@ model SecurityEvent {
 }
 
 model BiometricProfile {
-  id                 String   @id @default(uuid())
-  userId             String   @unique
+  id                 String    @id @default(uuid())
+  userId             String    @unique
   
-  faceTemplate       String?  // Encrypted vector
+  faceTemplate       String?   // Encrypted vector
   voiceTemplate      String?
-  fingerprintTemplate String? // Optional (simulated)
+  fingerprintTemplate String?  // Optional (simulated)
 
   faceSalt           String?
   voiceSalt          String?
   fingerprintSalt    String?
 
-  createdAt          DateTime @default(now())
+  faceConsentAt      DateTime?
+  voiceConsentAt     DateTime?
+  consentVersion     String?
+  updatedAt          DateTime? @updatedAt
 
-  user               User     @relation(fields: [userId], references: [id])
+  createdAt          DateTime  @default(now())
+
+  user               User      @relation(fields: [userId], references: [id])
+}
+
+model BiometricConsent {
+  id                      String    @id @default(uuid())
+  userId                  String    @unique
+  faceConsent             Boolean   @default(false)
+  voiceConsent            Boolean   @default(false)
+  behavioralConsent       Boolean   @default(false)
+  continuousCameraConsent Boolean   @default(false)
+  consentVersion          String    @default("1.0")
+  consentedAt             DateTime?
+  withdrawnAt             DateTime?
+  ipAddress               String?
+  updatedAt               DateTime  @default(now()) @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 }
 
 enum Role {

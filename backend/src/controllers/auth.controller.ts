@@ -9,6 +9,7 @@ import { BiometricService } from '../services/biometric.service';
 import { CryptoService } from '../services/crypto.service';
 import { RefreshTokenService } from '../services/refreshToken.service';
 import { logEvent } from '../services/audit.service';
+import { analyzeBehavior } from '../behavioral';
 import {
     clearRefreshAuthCookies,
     extractClientMetadata,
@@ -638,7 +639,16 @@ export const continuousVerify = async (req: Request, res: Response, next: NextFu
 
         // 2. Read server-side receipt time independently of client timestamp
         const serverReceiptTime = new Date();
-        const { presence, behavioral } = req.body || {};
+        const parseJsonField = (val: unknown) => {
+            if (!val) return undefined;
+            if (typeof val === 'string') {
+                try { return JSON.parse(val); } catch { return undefined; }
+            }
+            return typeof val === 'object' ? val : undefined;
+        };
+        const presence = parseJsonField(req.body?.presence);
+        const behavioral = parseJsonField(req.body?.behavioral);
+        const consent = await prisma.biometricConsent.findUnique({ where: { userId } });
 
         // 3. Compute elapsed time since last updated session timestamp
         const lastUpdatedTime = session.updatedAt ? session.updatedAt.getTime() : session.createdAt.getTime();
@@ -670,6 +680,19 @@ export const continuousVerify = async (req: Request, res: Response, next: NextFu
             });
         }
 
+        // Only process behavioral signals when user has not withdrawn behavioral consent and metrics contain real interaction counts
+        if (behavioral && (!consent || (consent.withdrawnAt === null && consent.behavioralConsent !== false))) {
+            const behaviorEval = analyzeBehavior(behavioral);
+            if (behaviorEval.sufficientEvidence && behaviorEval.isAnomalous && behaviorEval.riskSeverity > 0) {
+                riskEvents.push({
+                    type: 'SESSION_ANOMALY',
+                    severity: behaviorEval.riskSeverity,
+                    timestamp: serverReceiptTime,
+                    description: behaviorEval.reasons.join('; '),
+                });
+            }
+        }
+
         if (presence && presence.faceDetected === false) {
             riskEvents.push({
                 type: 'BIOMETRIC_FAILURE',
@@ -679,72 +702,93 @@ export const continuousVerify = async (req: Request, res: Response, next: NextFu
             });
         }
 
-        // 4.5 Process uploaded face frame if present
-        let newEvidence: NormalizedEvidence[] = [];
+        // 4.5 Process uploaded face frame if present (and camera consent not explicitly declined/withdrawn)
+        const newEvidence: NormalizedEvidence[] = [];
 
         if (req.file) {
-            let faceEvidence: NormalizedEvidence;
-            try {
-                faceEvidence = await BiometricService.extractFace(req.file.path);
-                
-                if (faceEvidence.status === 'PASS' && faceEvidence.metadata?.rawEmbedding) {
-                    const profile = await prisma.biometricProfile.findUnique({ where: { userId } });
-                    if (profile && profile.faceTemplate) {
-                        const storedTemplate = JSON.parse(CryptoService.decryptTemplate(profile.faceTemplate));
-                        const similarity = cosineSimilarity(faceEvidence.metadata.rawEmbedding, storedTemplate);
-                        const envThreshold = process.env.FACE_SIMILARITY_THRESHOLD;
-                        const threshold = envThreshold ? parseFloat(envThreshold) : 0.50;
-
-                        logger.info(`[Continuous Verify] Cosine similarity: ${similarity.toFixed(4)} (Threshold: ${threshold.toFixed(2)})`);
-                        
-                        if (!faceEvidence.metadata) faceEvidence.metadata = {};
-                        (faceEvidence.metadata as any).similarityScore = similarity;
-                        (faceEvidence as any).similarityScore = similarity;
-                        faceEvidence.confidence = similarity;
-
-                        if (similarity >= threshold) {
-                            faceEvidence.status = 'PASS';
-                            faceEvidence.isContradictory = false;
-                        } else {
-                            faceEvidence.status = 'FAIL';
-                            faceEvidence.isContradictory = true;
-                            faceEvidence.metadata.reason = 'Face Mismatch';
-                            faceEvidence.confidence = 0;
-                        }
+            if (consent && (consent.withdrawnAt !== null || consent.continuousCameraConsent === false)) {
+                try { fs.unlinkSync(req.file.path); } catch { /* ignore */ }
+            } else {
+                let faceEvidence: NormalizedEvidence;
+                try {
+                    const fileCheck = BiometricService.validateUploadedFile(req.file.path, 'IMAGE');
+                    if (!fileCheck.valid) {
+                        faceEvidence = {
+                            source: 'BiometricService',
+                            category: 'HUMAN',
+                            modality: 'FACE',
+                            status: 'INSUFFICIENT_DATA',
+                            confidence: 0,
+                            quality: 0,
+                            timestamp: new Date().toISOString(),
+                            expiresAt: new Date(Date.now() + 60000).toISOString(),
+                            isContradictory: false,
+                            isSpoofed: false,
+                            modelVersion: 'unknown',
+                            metadata: { reason: fileCheck.reason || 'Invalid image frame' }
+                        };
                     } else {
-                        faceEvidence.status = 'FAIL';
-                        if (!faceEvidence.metadata) faceEvidence.metadata = {};
-                        faceEvidence.metadata.reason = 'No enrolled face template';
-                        faceEvidence.confidence = 0;
+                        faceEvidence = await BiometricService.extractFace(req.file.path);
+
+                        if (faceEvidence.status === 'PASS' && BiometricService.isValidEmbedding(faceEvidence.metadata?.rawEmbedding, 512)) {
+                            const profile = await prisma.biometricProfile.findUnique({ where: { userId } });
+                            if (profile && profile.faceTemplate) {
+                                const storedTemplate = JSON.parse(CryptoService.decryptTemplate(profile.faceTemplate));
+                                const similarity = cosineSimilarity(faceEvidence.metadata.rawEmbedding, storedTemplate);
+                                const envThreshold = process.env.FACE_SIMILARITY_THRESHOLD;
+                                const threshold = envThreshold ? parseFloat(envThreshold) : 0.50;
+
+                                if (!faceEvidence.metadata) faceEvidence.metadata = {};
+                                (faceEvidence.metadata as any).similarityScore = similarity;
+                                (faceEvidence as any).similarityScore = similarity;
+                                faceEvidence.confidence = similarity;
+
+                                if (similarity >= threshold) {
+                                    faceEvidence.status = 'PASS';
+                                    faceEvidence.isContradictory = false;
+                                } else {
+                                    faceEvidence.status = 'FAIL';
+                                    faceEvidence.isContradictory = true;
+                                    faceEvidence.metadata.reason = 'Face Mismatch';
+                                    faceEvidence.confidence = 0;
+                                }
+                            } else {
+                                faceEvidence.status = 'FAIL';
+                                if (!faceEvidence.metadata) faceEvidence.metadata = {};
+                                faceEvidence.metadata.reason = 'No enrolled face template';
+                                faceEvidence.confidence = 0;
+                            }
+                        }
+                    }
+                } catch (e: any) {
+                    logger.error("Continuous auth face processing failed:", e);
+                    faceEvidence = {
+                        source: 'BiometricService',
+                        category: 'HUMAN',
+                        modality: 'FACE',
+                        status: 'UNAVAILABLE',
+                        confidence: 0,
+                        quality: 0,
+                        timestamp: new Date().toISOString(),
+                        expiresAt: new Date(Date.now() + 60000).toISOString(),
+                        isContradictory: false,
+                        isSpoofed: false,
+                        modelVersion: 'unknown',
+                        metadata: { reason: e.message }
+                    };
+                } finally {
+                    try {
+                        fs.unlinkSync(req.file.path);
+                    } catch (unlinkErr) {
+                        logger.warn("Failed to delete continuous-verify file:", unlinkErr);
                     }
                 }
-            } catch (e: any) {
-                logger.error("Continuous auth face processing failed:", e);
-                faceEvidence = {
-                    source: 'BiometricService',
-                    category: 'HUMAN',
-                    modality: 'FACE',
-                    status: 'UNAVAILABLE',
-                    confidence: 0,
-                    quality: 0,
-                    timestamp: new Date().toISOString(),
-                    expiresAt: new Date().toISOString(),
-                    isContradictory: false,
-                    isSpoofed: false,
-                    modelVersion: 'unknown',
-                    metadata: { reason: e.message }
-                };
-            } finally {
-                try {
-                    fs.unlinkSync(req.file.path);
-                } catch (unlinkErr) {
-                    logger.warn("Failed to delete continuous-verify file:", unlinkErr);
-                }
+                if (faceEvidence.metadata) delete faceEvidence.metadata.rawEmbedding;
+                newEvidence.push(faceEvidence);
             }
-            newEvidence.push(faceEvidence);
         }
 
-        if (req.file && newEvidence[0] && (newEvidence[0].status === 'INSUFFICIENT_DATA' || newEvidence[0].status === 'UNAVAILABLE')) {
+        if (newEvidence[0] && (newEvidence[0].status === 'INSUFFICIENT_DATA' || newEvidence[0].status === 'UNAVAILABLE')) {
             riskEvents.push({
                 type: 'BIOMETRIC_FAILURE',
                 severity: 25,
@@ -766,6 +810,7 @@ export const continuousVerify = async (req: Request, res: Response, next: NextFu
         res.json({
             success: decision.nextSessionState === 'ACTIVE',
             sessionStatus: decision.nextSessionState,
+            continuousState: decision.continuousState || 'NORMAL',
             action: decision.action,
             reason: decision.reason,
             requiredFactors: decision.requiredFactors

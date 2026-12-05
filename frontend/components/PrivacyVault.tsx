@@ -1,14 +1,20 @@
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
   Database, Download, Eye, Trash2, Shield, History, 
   FileKey, Fingerprint, ScanFace, Mic, Activity, 
   CheckCircle2, XCircle, AlertCircle, Battery
 } from 'lucide-react';
 import { PrivacySetting, BiometricAsset, DataAccessLog } from '../types';
+import { api } from '../services/api';
+import { continuousAuthService } from '../services/continuousAuthService';
 
-// --- MOCK DATA ---
-const INITIAL_SETTINGS: PrivacySetting[] = [];
+const DEFAULT_CONSENT_SETTINGS: PrivacySetting[] = [
+    { id: 'faceConsent', label: 'Face Biometric Authentication', category: 'ESSENTIAL', description: 'Allow encrypted storage of 512-D InsightFace templates for login verification.', enabled: false },
+    { id: 'voiceConsent', label: 'Voice Biometric Authentication', category: 'ESSENTIAL', description: 'Allow encrypted storage of 192-D ECAPA-TDNN voiceprints for speaker verification.', enabled: false },
+    { id: 'behavioralConsent', label: 'Behavioral Telemetry (Non-PII)', category: 'ESSENTIAL', description: 'Collect pointer trajectory and anonymous key-flight timing intervals without reading typed text.', enabled: false },
+    { id: 'continuousCameraConsent', label: 'Continuous Presence Verification', category: 'OPTIONAL', description: 'Periodic webcam verification during active authenticated sessions.', enabled: false },
+];
 
 const INITIAL_ASSETS: BiometricAsset[] = [];
 
@@ -16,21 +22,125 @@ const INITIAL_LOGS: DataAccessLog[] = [];
 
 const PrivacyVault: React.FC = () => {
     const [activeTab, setActiveTab] = useState<'consents' | 'assets' | 'audit'>('consents');
-    const [settings, setSettings] = useState(INITIAL_SETTINGS);
-    const [assets, setAssets] = useState(INITIAL_ASSETS);
-    const [logs, setLogs] = useState(INITIAL_LOGS);
-    const [privacyBudget, setPrivacyBudget] = useState(85); // Daily Budget 100
+    const [settings, setSettings] = useState<PrivacySetting[]>(DEFAULT_CONSENT_SETTINGS);
+    const [assets, setAssets] = useState<BiometricAsset[]>(INITIAL_ASSETS);
+    const [logs, setLogs] = useState<DataAccessLog[]>(INITIAL_LOGS);
+    const [privacyBudget] = useState(100);
+    const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
-    const toggleSetting = (id: string) => {
-        setSettings(prev => prev.map(s => s.id === id ? { ...s, enabled: !s.enabled } : s));
-        const setting = settings.find(s => s.id === id);
-        addLog('User (You)', 'UPDATE', `Consent: ${setting?.label}`, `Changed to ${!setting?.enabled}`);
+    useEffect(() => {
+        const loadData = async () => {
+            try {
+                const [consent, enroll] = await Promise.all([
+                    api.biometric.getConsent().catch(() => null),
+                    api.getEnrollmentStatus().catch(() => null),
+                ]);
+
+                if (consent) {
+                    const active = consent.withdrawnAt === null || consent.withdrawnAt === undefined;
+                    const faceOn = Boolean(consent.faceConsent) && active;
+                    const voiceOn = Boolean(consent.voiceConsent) && active;
+                    const behavOn = Boolean(consent.behavioralConsent) && active;
+                    const camOn = Boolean(consent.continuousCameraConsent) && active;
+                    setSettings(prev => prev.map(s => {
+                        if (s.id === 'faceConsent') return { ...s, enabled: faceOn };
+                        if (s.id === 'voiceConsent') return { ...s, enabled: voiceOn };
+                        if (s.id === 'behavioralConsent') return { ...s, enabled: behavOn };
+                        if (s.id === 'continuousCameraConsent') return { ...s, enabled: camOn };
+                        return s;
+                    }));
+                    continuousAuthService.setConsentState(behavOn, camOn);
+                }
+
+                if (enroll) {
+                    setAssets([
+                        {
+                            id: 'face-asset',
+                            type: 'FACE',
+                            status: enroll.faceEnrolled ? 'ENROLLED' : 'REVOKED',
+                            enrolledDate: enroll.faceEnrolled ? 'Active (Encrypted AES-256-GCM)' : 'Not Enrolled',
+                            lastUsed: 'Verified on session auth',
+                            dataHash: enroll.faceEnrolled ? 'v1:gcm (Protected Server Vault)' : 'null',
+                        },
+                        {
+                            id: 'voice-asset',
+                            type: 'VOICE',
+                            status: enroll.voiceEnrolled ? 'ENROLLED' : 'REVOKED',
+                            enrolledDate: enroll.voiceEnrolled ? 'Active (Encrypted AES-256-GCM)' : 'Not Enrolled',
+                            lastUsed: 'Verified on session auth',
+                            dataHash: enroll.voiceEnrolled ? 'v1:gcm (Protected Server Vault)' : 'null',
+                        },
+                    ]);
+                }
+
+                const token = sessionStorage.getItem('accessToken');
+                if (token) {
+                    const auditRes = await fetch('http://localhost:8080/api/auth/audit', {
+                        headers: { Authorization: `Bearer ${token}` },
+                    });
+                    if (auditRes.ok) {
+                        const auditJson = await auditRes.json();
+                        if (Array.isArray(auditJson.timeline)) {
+                            setLogs(auditJson.timeline.map((item: any) => ({
+                                id: item.id,
+                                timestamp: item.timestamp,
+                                actor: 'Authenticated Account',
+                                action: item.status === 'FAILED' ? 'DELETE' : 'READ',
+                                resource: item.type,
+                                purpose: item.description,
+                            })));
+                        }
+                    }
+                }
+            } catch {
+                // Keep fail-safe empty UI state on load errors
+            }
+        };
+        loadData();
+    }, []);
+
+    const toggleSetting = async (id: string) => {
+        const current = settings.find(s => s.id === id);
+        if (!current) return;
+        const nextVal = !current.enabled;
+
+        try {
+            const updated = await api.biometric.updateConsent({ [id]: nextVal });
+            const active = updated.withdrawnAt === null || updated.withdrawnAt === undefined;
+            continuousAuthService.setConsentState(
+                Boolean(updated.behavioralConsent) && active,
+                Boolean(updated.continuousCameraConsent) && active
+            );
+            setSettings(prev => prev.map(s => s.id === id ? { ...s, enabled: nextVal } : s));
+            addLog('User (You)', 'UPDATE', `Consent: ${current.label}`, `Changed to ${nextVal}`);
+            setStatusMessage(`Updated consent for ${current.label}.`);
+        } catch (err: any) {
+            setStatusMessage(err.message || 'Failed to update consent setting.');
+        }
     };
 
-    const revokeAsset = (id: string) => {
-        setAssets(prev => prev.map(a => a.id === id ? { ...a, status: 'REVOKED', dataHash: 'null' } : a));
-        const asset = assets.find(a => a.id === id);
-        addLog('User (You)', 'DELETE', `${asset?.type} Template`, 'Right to Erasure Request');
+    const revokeAsset = async (id: string) => {
+        try {
+            await api.biometric.revokeProfile();
+            setAssets(prev => prev.map(a => ({ ...a, status: 'REVOKED', dataHash: 'null' })));
+            addLog('User (You)', 'DELETE', `Biometric Templates (${id})`, 'Right to Erasure / Revocation');
+            setStatusMessage('Biometric profile revoked. Re-enrollment required before next biometric login.');
+        } catch (err: any) {
+            setStatusMessage(err.message || 'Revocation requires recent authentication (STEP_UP_REQUIRED).');
+        }
+    };
+
+    const handlePurgeBiometrics = async () => {
+        try {
+            await api.biometric.deleteProfile();
+            setAssets(prev => prev.map(a => ({ ...a, status: 'REVOKED', dataHash: 'null' })));
+            setSettings(prev => prev.map(s => ({ ...s, enabled: false })));
+            continuousAuthService.setConsentState(false, false);
+            addLog('User (You)', 'DELETE', 'All Biometric Data & Consents', 'Permanent Biometric Erasure');
+            setStatusMessage('All biometric templates, challenges, and consents permanently deleted.');
+        } catch (err: any) {
+            setStatusMessage(err.message || 'Permanent deletion requires recent authentication.');
+        }
     };
 
     const addLog = (actor: string, action: any, resource: string, purpose: string) => {
@@ -59,11 +169,20 @@ const PrivacyVault: React.FC = () => {
                     <button className="px-3 py-2 bg-white border border-slate-200 hover:border-cyan-500 text-slate-600 hover:text-cyan-600 rounded-lg text-xs font-semibold flex items-center transition-colors shadow-sm">
                         <Download className="w-3 h-3 mr-2" /> Download My Data
                     </button>
-                    <button className="px-3 py-2 bg-white border border-slate-200 hover:border-red-500 text-slate-600 hover:text-red-600 rounded-lg text-xs font-semibold flex items-center transition-colors shadow-sm">
-                        <Trash2 className="w-3 h-3 mr-2" /> Purge Account
+                    <button
+                        type="button"
+                        onClick={handlePurgeBiometrics}
+                        className="px-3 py-2 bg-white border border-slate-200 hover:border-red-500 text-slate-600 hover:text-red-600 rounded-lg text-xs font-semibold flex items-center transition-colors shadow-sm"
+                    >
+                        <Trash2 className="w-3 h-3 mr-2" /> Delete Biometric Data
                     </button>
                 </div>
             </div>
+            {statusMessage && (
+                <div className="px-6 py-2.5 bg-cyan-50 border-b border-cyan-100 text-xs text-cyan-800 font-medium">
+                    {statusMessage}
+                </div>
+            )}
 
             {/* Privacy Budget Section */}
             <div className="p-6 bg-gradient-to-r from-slate-900 to-slate-800 text-white">

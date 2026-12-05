@@ -1,7 +1,5 @@
-import { PrismaClient } from '@prisma/client';
 import crypto from 'crypto';
-
-const prisma = new PrismaClient();
+import prisma from '../prisma';
 
 const CHALLENGE_VOCABULARY = ['TURN_LEFT', 'TURN_RIGHT'];
 const VOICE_VOCABULARY = [
@@ -9,7 +7,14 @@ const VOICE_VOCABULARY = [
     'green mountain',
     'secure access',
     'open the vault',
-    'digital shield'
+    'digital shield',
+    'verify voice now',
+    'silent harbor nine',
+    'silver summit two',
+    'amber beacon seven',
+    'crystal portal four',
+    'bright horizon five',
+    'iron bastion three',
 ];
 const EXPIRY_SECONDS = 120;
 
@@ -27,22 +32,20 @@ export interface LivenessChallenge {
 
 export class ChallengeService {
     /**
-     * Generates a random sequence of 1 to 3 actions.
+     * Generates a cryptographically random sequence of 1 to 3 actions.
      */
     private static generateRandomSequence(): ChallengeAction[] {
-        const length = Math.floor(Math.random() * 3) + 1; // 1 to 3 challenges
+        const length = crypto.randomInt(1, 4); // 1 to 3 challenges
         const sequence: ChallengeAction[] = [];
-        
+
         for (let i = 0; i < length; i++) {
-            // Pick a random action
-            let action = CHALLENGE_VOCABULARY[Math.floor(Math.random() * CHALLENGE_VOCABULARY.length)] as ChallengeAction;
-            // Prevent consecutive duplicates
+            let action = CHALLENGE_VOCABULARY[crypto.randomInt(0, CHALLENGE_VOCABULARY.length)] as ChallengeAction;
             while (sequence.length > 0 && sequence[sequence.length - 1] === action) {
-                action = CHALLENGE_VOCABULARY[Math.floor(Math.random() * CHALLENGE_VOCABULARY.length)] as ChallengeAction;
+                action = CHALLENGE_VOCABULARY[crypto.randomInt(0, CHALLENGE_VOCABULARY.length)] as ChallengeAction;
             }
             sequence.push(action);
         }
-        
+
         return sequence;
     }
 
@@ -55,12 +58,11 @@ export class ChallengeService {
         }
 
         const nonce = crypto.randomBytes(16).toString('hex');
-        
-        // Enrollment (userId) gets a strict 2-step challenge sequence.
-        // Login (sessionId) gets a randomized sequence.
+
+        // Enrollment (userId) gets a deterministic 2-step randomized order.
         let sequence = this.generateRandomSequence();
         if (userId) {
-            sequence = Math.random() > 0.5 ? ['TURN_LEFT', 'TURN_RIGHT'] : ['TURN_RIGHT', 'TURN_LEFT'];
+            sequence = crypto.randomInt(0, 2) === 1 ? ['TURN_LEFT', 'TURN_RIGHT'] : ['TURN_RIGHT', 'TURN_LEFT'];
         }
 
         const expiresAt = new Date(Date.now() + EXPIRY_SECONDS * 1000);
@@ -97,7 +99,7 @@ export class ChallengeService {
         const nonce = crypto.randomBytes(16).toString('hex');
         
         // Pick a random phrase
-        const phrase = VOICE_VOCABULARY[Math.floor(Math.random() * VOICE_VOCABULARY.length)];
+        const phrase = VOICE_VOCABULARY[crypto.randomInt(0, VOICE_VOCABULARY.length)];
 
         const expiresAt = new Date(Date.now() + EXPIRY_SECONDS * 1000);
 

@@ -180,6 +180,7 @@ export const FaceEnrollmentCeremony: React.FC<FaceEnrollmentCeremonyProps> = ({
     });
     const [healthError, setHealthError] = useState<string | null>(null);
     const [readyToBegin, setReadyToBegin] = useState(false);
+    const [consentAccepted, setConsentAccepted] = useState(false);
 
     // Liveness Stage 5 temporal sequence tracking
     const livenessTargetRef = useRef<'TURN_LEFT' | 'TURN_RIGHT'>('TURN_LEFT');
@@ -747,7 +748,7 @@ export const FaceEnrollmentCeremony: React.FC<FaceEnrollmentCeremonyProps> = ({
         ]);
 
         const blobs = sessionRef.current.samples.map(s => s.blob);
-        const result = await faceVerificationService.runEnrollmentCeremony(profileId, blobs, sessionRef.current.samples, enrollmentToken);
+        const result = await faceVerificationService.runEnrollmentCeremony(profileId, blobs, sessionRef.current.samples, enrollmentToken, undefined, undefined, consentAccepted);
 
         if (result.success) {
             setState("COMMITTING");
@@ -975,13 +976,27 @@ export const FaceEnrollmentCeremony: React.FC<FaceEnrollmentCeremonyProps> = ({
                             </button>
                         )}
                         {readyToBegin && (
-                            <button
-                                type="button"
-                                onClick={() => { setState("POSITIONING"); startCamera(); }}
-                                className="px-6 py-3 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl shadow-md transition-colors flex items-center space-x-2"
-                            >
-                                <span>Begin Enrollment →</span>
-                            </button>
+                            <div className="space-y-3 w-full max-w-sm mx-auto">
+                                <label className="flex items-start space-x-2.5 p-3 bg-blue-50/70 border border-blue-200 rounded-xl text-left cursor-pointer font-sans font-normal">
+                                    <input
+                                        type="checkbox"
+                                        checked={consentAccepted}
+                                        onChange={(e) => setConsentAccepted(e.target.checked)}
+                                        className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                                    />
+                                    <span className="text-[11px] text-slate-700 leading-snug">
+                                        I consent to extracting and storing an encrypted 512-D facial template on the BioShield server for login verification. Raw images are discarded after processing and may be revoked at any time.
+                                    </span>
+                                </label>
+                                <button
+                                    type="button"
+                                    disabled={!consentAccepted}
+                                    onClick={() => { setState("POSITIONING"); startCamera(); }}
+                                    className="w-full px-6 py-3 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-xl shadow-md transition-colors flex items-center justify-center space-x-2"
+                                >
+                                    <span>Begin Enrollment →</span>
+                                </button>
+                            </div>
                         )}
                     </div>
                 </div>

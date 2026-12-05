@@ -1,6 +1,9 @@
 import { TrustState } from './trust.service';
 import { IdentityModality } from '../types/evidence';
 
+export type PolicyAction = 'ALLOW' | 'REQUIRE_MFA' | 'RESTRICT' | 'LOCK' | 'OBSERVE';
+export type ContinuousAuthState = 'NORMAL' | 'ELEVATED_RISK' | 'STEP_UP_REQUIRED' | 'RESTRICTED' | 'REVOKED';
+
 export interface PolicyContext {
     trustState: TrustState;
     riskLevel: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
@@ -10,15 +13,16 @@ export interface PolicyContext {
     authenticationStage: 'INITIAL_LOGIN' | 'CONTINUOUS' | 'STEP_UP';
     sessionState?: string;
     fusionDecision?: 'MATCH' | 'LOW_CONFIDENCE' | 'CONFLICT' | 'SPOOF_DETECTED' | 'INSUFFICIENT_EVIDENCE';
+    hasSubmittedEvidence?: boolean;
+    onlyOperationalInsufficient?: boolean;
 }
-
-export type PolicyAction = 'ALLOW' | 'REQUIRE_MFA' | 'RESTRICT' | 'LOCK' | 'OBSERVE';
 
 export interface PolicyDecision {
     action: PolicyAction;
     requiredFactors: IdentityModality[];
     reason: string;
     nextSessionState: 'ACTIVE' | 'CHALLENGE_REQUIRED' | 'STEP_UP_REQUIRED' | 'RESTRICTED' | 'LOCKED' | 'TERMINATED' | 'FACE_VERIFIED' | 'VOICE_VERIFIED';
+    continuousState?: ContinuousAuthState;
 }
 
 import { logger } from '../utils/logger';
@@ -50,7 +54,8 @@ export class PolicyEngineService {
                 action: 'LOCK',
                 requiredFactors: [],
                 reason: 'Critical risk or Locked trust state.',
-                nextSessionState: 'LOCKED'
+                nextSessionState: 'LOCKED',
+                continuousState: 'REVOKED'
             };
         }
 
@@ -60,7 +65,56 @@ export class PolicyEngineService {
                 action: 'RESTRICT',
                 requiredFactors: [],
                 reason: 'Spoof detected by Fusion Engine. Immediate restriction.',
-                nextSessionState: 'RESTRICTED'
+                nextSessionState: 'RESTRICTED',
+                continuousState: 'RESTRICTED'
+            };
+        }
+
+        // 1.5 Passive Continuous Heartbeat (ACTIVE session with no fresh biometric sample submitted)
+        // Missing evidence is NEVER promoted to MATCH, and passive active-session heartbeats
+        // are driven explicitly by risk signals without breaking active UX on calm heartbeats.
+        if (authenticationStage === 'CONTINUOUS' && sessionState === 'ACTIVE' && context.hasSubmittedEvidence === false) {
+            if (riskLevel === 'HIGH' || trustState === 'RESTRICTED') {
+                return {
+                    action: 'REQUIRE_MFA',
+                    requiredFactors: this.getNextFactors(completedFactors, failedFactors, availableFactors),
+                    reason: 'High risk detected during continuous monitoring. Mandatory step-up required.',
+                    nextSessionState: 'STEP_UP_REQUIRED',
+                    continuousState: 'STEP_UP_REQUIRED'
+                };
+            }
+            if (riskLevel === 'MEDIUM' || trustState === 'OBSERVE' || trustState === 'CHALLENGE') {
+                return {
+                    action: 'OBSERVE',
+                    requiredFactors: [],
+                    reason: 'Moderate risk signal observed during continuous monitoring.',
+                    nextSessionState: 'ACTIVE',
+                    continuousState: 'ELEVATED_RISK'
+                };
+            }
+            return {
+                action: 'OBSERVE',
+                requiredFactors: [],
+                reason: 'Continuous session heartbeat nominal (no fresh biometric claim).',
+                nextSessionState: 'ACTIVE',
+                continuousState: 'NORMAL'
+            };
+        }
+
+        // Single noisy operational miss during ACTIVE continuous session avoids aggressive silent revocation
+        if (
+            authenticationStage === 'CONTINUOUS' &&
+            sessionState === 'ACTIVE' &&
+            context.fusionDecision === 'INSUFFICIENT_EVIDENCE' &&
+            context.onlyOperationalInsufficient === true &&
+            riskLevel !== 'HIGH'
+        ) {
+            return {
+                action: 'OBSERVE',
+                requiredFactors: [],
+                reason: 'Transient insufficient continuous evidence observed; escalating risk monitoring.',
+                nextSessionState: 'ACTIVE',
+                continuousState: 'ELEVATED_RISK'
             };
         }
 
@@ -70,7 +124,8 @@ export class PolicyEngineService {
                 action: 'REQUIRE_MFA',
                 requiredFactors: this.getNextFactors(completedFactors, failedFactors, availableFactors),
                 reason: 'Identity contradiction detected. Challenge required.',
-                nextSessionState: 'CHALLENGE_REQUIRED'
+                nextSessionState: 'CHALLENGE_REQUIRED',
+                continuousState: 'STEP_UP_REQUIRED'
             };
         }
 
@@ -79,7 +134,8 @@ export class PolicyEngineService {
                 action: 'REQUIRE_MFA',
                 requiredFactors: this.getNextFactors(completedFactors, failedFactors, availableFactors),
                 reason: 'Insufficient biometric evidence. Challenge required.',
-                nextSessionState: 'CHALLENGE_REQUIRED'
+                nextSessionState: 'CHALLENGE_REQUIRED',
+                continuousState: 'STEP_UP_REQUIRED'
             };
         }
 
@@ -88,7 +144,8 @@ export class PolicyEngineService {
                 action: 'REQUIRE_MFA',
                 requiredFactors: this.getNextFactors(completedFactors, failedFactors, availableFactors),
                 reason: 'Low confidence in identity. Step-up challenge required.',
-                nextSessionState: 'CHALLENGE_REQUIRED'
+                nextSessionState: 'CHALLENGE_REQUIRED',
+                continuousState: 'STEP_UP_REQUIRED'
             };
         }
 
@@ -99,14 +156,16 @@ export class PolicyEngineService {
                     action: 'REQUIRE_MFA',
                     requiredFactors: this.getNextFactors(completedFactors, failedFactors, availableFactors),
                     reason: 'High risk detected. Mandatory Step-Up.',
-                    nextSessionState: 'STEP_UP_REQUIRED'
+                    nextSessionState: 'STEP_UP_REQUIRED',
+                    continuousState: 'STEP_UP_REQUIRED'
                 };
             } else {
                 return {
                     action: 'RESTRICT',
                     requiredFactors: [],
                     reason: 'High risk and no available step-up factors.',
-                    nextSessionState: 'RESTRICTED'
+                    nextSessionState: 'RESTRICTED',
+                    continuousState: 'RESTRICTED'
                 };
             }
         }
@@ -148,7 +207,8 @@ export class PolicyEngineService {
                     action: 'ALLOW',
                     requiredFactors: [],
                     reason: 'Identity is strongly trusted.',
-                    nextSessionState: 'ACTIVE'
+                    nextSessionState: 'ACTIVE',
+                    continuousState: 'NORMAL'
                 };
             
             case 'OBSERVE':
@@ -156,7 +216,8 @@ export class PolicyEngineService {
                     action: 'OBSERVE',
                     requiredFactors: [],
                     reason: 'Monitoring identity. Confidence is acceptable but not high.',
-                    nextSessionState: 'ACTIVE'
+                    nextSessionState: 'ACTIVE',
+                    continuousState: 'ELEVATED_RISK'
                 };
 
             case 'CHALLENGE':

@@ -12,7 +12,7 @@ describe('Phase 8C: Evidence Normalization (NormalizedEvidence)', () => {
             quality_metrics: { confidence: 0.98 },
             quality: { score: 95 },
             model: { version: '2.0.0' },
-            embedding: [0.1, 0.2]
+            embedding: new Array(512).fill(0.1)
         });
 
         const evidence: NormalizedEvidence = await BiometricService.extractFace('dummy.jpg', true);

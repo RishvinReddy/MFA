@@ -55,14 +55,19 @@ describe('Phase 2 Voice Enrollment (ECAPA-TDNN -> Prisma)', () => {
 
         // Mock extractVoice so registration doesn't hit the offline Python server
         const { BiometricService } = require('../src/services/biometric.service');
+        const uniqueIdx = Math.floor(Math.random() * 192);
+        const uniqueEmb = new Array(192).fill(0);
+        uniqueEmb[uniqueIdx] = 0.8;
+        uniqueEmb[(uniqueIdx + 37) % 192] = -0.6;
         const enrollSpy = jest.spyOn(BiometricService, 'extractVoice').mockResolvedValue({
             status: 'PASS',
-            metadata: { rawEmbedding: new Array(192).fill(0.5) }
+            metadata: { rawEmbedding: uniqueEmb }
         });
 
         const res = await request(app)
             .post('/api/biometric/register')
             .set('x-enrollment-token', enrollmentToken)
+            .field('consentAccepted', 'true')
             .attach('voice', dummyWavPath);
         
         if (fs.existsSync(dummyWavPath)) fs.unlinkSync(dummyWavPath);

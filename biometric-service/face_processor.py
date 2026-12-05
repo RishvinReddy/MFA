@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import logging
 import cv2
 import numpy as np
 from typing import Optional, Tuple
+
+logger = logging.getLogger("bioshield.face")
 
 
 class FaceProcessor:
@@ -60,7 +63,7 @@ class FaceProcessor:
         t_detect_end = _time.perf_counter()
 
         if bboxes.shape[0] == 0:
-            print(f"[get_fast] detect={((t_detect_end-t_detect_start)*1000):.0f}ms faces=0")
+            logger.debug("face_detect_fast detect_ms=%.1f faces=0", (t_detect_end - t_detect_start) * 1000)
             return []
 
         t_post_start = _time.perf_counter()
@@ -76,9 +79,12 @@ class FaceProcessor:
             ret.append(face)
         t_post_end = _time.perf_counter()
 
-        print(f"[get_fast] detect={((t_detect_end-t_detect_start)*1000):.0f}ms "
-              f"post={((t_post_end-t_post_start)*1000):.0f}ms "
-              f"faces={len(ret)}")
+        logger.debug(
+            "face_detect_fast detect_ms=%.1f post_ms=%.1f faces=%d",
+            (t_detect_end - t_detect_start) * 1000,
+            (t_post_end - t_post_start) * 1000,
+            len(ret),
+        )
         return ret
 
     def extract_embedding(self, bgr_img: np.ndarray) -> np.ndarray:
@@ -248,4 +254,4 @@ class FaceProcessor:
         ear_left = eye_aspect_ratio(left_eye)
         ear_right = eye_aspect_ratio(right_eye)
         
-        return float((ear_left + ear_right) / 2.0)
+        return float((ear_left + ear_right) / 2.0)

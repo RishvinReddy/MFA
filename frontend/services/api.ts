@@ -628,6 +628,62 @@ export const api = {
         }
     },
 
+    biometric: {
+        async getConsent(enrollmentToken?: string) {
+            const headers: Record<string, string> = {};
+            if (enrollmentToken) {
+                headers["x-enrollment-token"] = enrollmentToken;
+            } else {
+                const token = sessionStorage.getItem('accessToken');
+                if (token) headers["Authorization"] = `Bearer ${token}`;
+            }
+            const res = await fetch(`${BASE_URL}/api/biometric/consent`, { headers });
+            const result = await res.json();
+            if (!res.ok) throw new Error(result?.error?.message || result?.message || "Failed to fetch consent settings");
+            return result.consent;
+        },
+        async updateConsent(
+            patch: { faceConsent?: boolean; voiceConsent?: boolean; behavioralConsent?: boolean; continuousCameraConsent?: boolean; withdrawAll?: boolean },
+            enrollmentToken?: string
+        ) {
+            const headers: Record<string, string> = { "Content-Type": "application/json" };
+            if (enrollmentToken) {
+                headers["x-enrollment-token"] = enrollmentToken;
+            } else {
+                const token = sessionStorage.getItem('accessToken');
+                if (token) headers["Authorization"] = `Bearer ${token}`;
+            }
+            const res = await fetch(`${BASE_URL}/api/biometric/consent`, {
+                method: "PUT",
+                headers,
+                body: JSON.stringify(patch)
+            });
+            const result = await res.json();
+            if (!res.ok) throw new Error(result?.error?.message || result?.message || "Failed to update consent settings");
+            return result.consent;
+        },
+        async revokeProfile() {
+            const token = sessionStorage.getItem('accessToken');
+            const res = await fetch(`${BASE_URL}/api/biometric/revoke`, {
+                method: "POST",
+                headers: { "Authorization": `Bearer ${token}` }
+            });
+            const result = await res.json();
+            if (!res.ok) throw new Error(result?.error?.message || result?.message || "Failed to revoke biometrics");
+            return result;
+        },
+        async deleteProfile() {
+            const token = sessionStorage.getItem('accessToken');
+            const res = await fetch(`${BASE_URL}/api/biometric/profile`, {
+                method: "DELETE",
+                headers: { "Authorization": `Bearer ${token}` }
+            });
+            const result = await res.json();
+            if (!res.ok) throw new Error(result?.error?.message || result?.message || "Failed to delete biometric data");
+            return result;
+        }
+    },
+
     native: {
         isNativeHost(): boolean {
             return typeof (window as any).bioShieldNative !== 'undefined' || typeof (window as any).chrome?.webview !== 'undefined';

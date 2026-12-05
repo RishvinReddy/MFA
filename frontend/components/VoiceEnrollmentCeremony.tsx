@@ -41,6 +41,7 @@ export const VoiceEnrollmentCeremony: React.FC<VoiceEnrollmentCeremonyProps> = (
         }))
     );
     const [currentSample, setCurrentSample] = useState(0);
+    const [consentAccepted, setConsentAccepted] = useState(false);
     const [globalError, setGlobalError]     = useState<string | null>(null);
     const [enrollComplete, setEnrollComplete] = useState(false);
     const [bars, setBars]                   = useState<number[]>(new Array(24).fill(6));
@@ -100,7 +101,7 @@ export const VoiceEnrollmentCeremony: React.FC<VoiceEnrollmentCeremonyProps> = (
         setGlobalError(null);
         
         const tokens = allSamples.map(s => s.token as string);
-        const result = await voiceVerificationService.finalizeEnrollment(profileId, tokens, enrollmentToken);
+        const result = await voiceVerificationService.finalizeEnrollment(profileId, tokens, enrollmentToken, consentAccepted);
         
         setFinalizing(false);
         if (result.success) {
@@ -117,6 +118,10 @@ export const VoiceEnrollmentCeremony: React.FC<VoiceEnrollmentCeremonyProps> = (
     };
 
     const recordSample = async (index: number) => {
+        if (!consentAccepted) {
+            setGlobalError('Please confirm biometric voice consent before recording.');
+            return;
+        }
         if (samples[index].status !== 'IDLE' || !samples[index].challengeId) return;
 
         setGlobalError(null);
@@ -172,7 +177,8 @@ export const VoiceEnrollmentCeremony: React.FC<VoiceEnrollmentCeremonyProps> = (
                 chunksRef.current, 
                 enrollmentToken,
                 samples[index].challengeId,
-                samples[index].nonce
+                samples[index].nonce,
+                consentAccepted
             );
 
             if (!result.success || !result.sample) {
@@ -273,6 +279,19 @@ export const VoiceEnrollmentCeremony: React.FC<VoiceEnrollmentCeremonyProps> = (
                     Speak naturally and clearly. Each recording is {RECORDING_DURATION / 1000} seconds.
                 </p>
             </div>
+
+            {/* Explicit Consent Gate */}
+            <label className="mb-5 flex items-start space-x-3 p-3.5 bg-violet-50/60 border border-violet-200 rounded-2xl text-left cursor-pointer">
+                <input
+                    type="checkbox"
+                    checked={consentAccepted}
+                    onChange={(e) => setConsentAccepted(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded border-slate-300 text-violet-600 focus:ring-violet-500"
+                />
+                <span className="text-xs text-slate-700 leading-relaxed">
+                    I consent to extracting and storing an encrypted 192-D voiceprint template on the BioShield server for authentication. Raw audio samples are deleted immediately after processing and may be revoked at any time in Privacy Vault.
+                </span>
+            </label>
 
             {/* Visualizer */}
             <div className="h-16 flex items-end justify-center space-x-1 mb-6 bg-slate-50 rounded-xl border border-slate-200 px-4 overflow-hidden">

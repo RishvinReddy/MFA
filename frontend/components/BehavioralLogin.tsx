@@ -26,12 +26,32 @@ interface BehavioralLoginProps {
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-/** Build a BehavioralMetrics snapshot for the completed session. */
-function buildMetrics(): BehavioralMetrics {
+interface PointerSample {
+    x: number;
+    y: number;
+    t: number;
+}
+
+/** Build genuine non-PII BehavioralMetrics from measured pointer & session duration; never fabricates constants. */
+function computeGenuineMetrics(startMs: number, samples: PointerSample[]): BehavioralMetrics {
+    const interactionTime = Math.max(0, (Date.now() - startMs) / 1000);
+    let mousePathEfficiency = 0;
+
+    if (samples.length >= 2) {
+        const first = samples[0];
+        const last = samples[samples.length - 1];
+        const straightDist = Math.hypot(last.x - first.x, last.y - first.y);
+        let pathLen = 0;
+        for (let i = 1; i < samples.length; i++) {
+            pathLen += Math.hypot(samples[i].x - samples[i - 1].x, samples[i].y - samples[i - 1].y);
+        }
+        mousePathEfficiency = pathLen > 0 ? Math.min(1, straightDist / pathLen) : 0;
+    }
+
     return {
-        typingVariance:      0.12,
-        mousePathEfficiency: 0.87,
-        interactionTime:     (Date.now() % 10000) / 1000,
+        typingVariance: 0,
+        mousePathEfficiency,
+        interactionTime,
     };
 }
 
@@ -55,8 +75,20 @@ export const BehavioralLogin: React.FC<BehavioralLoginProps> = ({ onLogin }) => 
     const [error, setError]                   = useState<string | null>(null);
     const [resetConfirm, setResetConfirm]     = useState(false);
 
-    // ── Behavioural telemetry (still collected at coordinator level) ──────────
+    // ── Behavioural telemetry (pointer trajectory & duration only, never keystrokes) ──
     const startTimeRef = useRef<number>(Date.now());
+    const pointerSamplesRef = useRef<PointerSample[]>([]);
+
+    useEffect(() => {
+        const onPointerMove = (e: MouseEvent) => {
+            if (pointerSamplesRef.current.length >= 200) {
+                pointerSamplesRef.current.shift();
+            }
+            pointerSamplesRef.current.push({ x: e.clientX, y: e.clientY, t: Date.now() });
+        };
+        window.addEventListener('mousemove', onPointerMove, { passive: true });
+        return () => window.removeEventListener('mousemove', onPointerMove);
+    }, []);
 
     // ─── Bootstrap — single authoritative startup decision ────────────────────
     useEffect(() => {
@@ -82,13 +114,14 @@ export const BehavioralLogin: React.FC<BehavioralLoginProps> = ({ onLogin }) => 
     const handlePasswordSuccess = (sessionId: string, userId: string, email: string, role: string) => {
         setIsSuccess(true);
         authFlowController.clearPendingAction();
+        const metrics = computeGenuineMetrics(startTimeRef.current, pointerSamplesRef.current);
         setTimeout(() => {
             onLogin(
                 sessionId,
                 userId,
                 email,
                 role,
-                buildMetrics()
+                metrics
             );
         }, 1000);
     };

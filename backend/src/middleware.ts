@@ -340,10 +340,6 @@ export const requireActiveSessionOrEnrollmentToken = async (req: Request, res: R
  */
 export const requireAuthenticatedContext = async (req: Request, res: Response, next: NextFunction) => {
     try {
-        if (req.headers['x-enrollment-token']) {
-            req.user = await validateEnrollmentTokenHeader(req);
-            return next();
-        }
         if (req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) {
             const { principal, session } = await validateJwtAndSession(req);
             req.user = principal;
@@ -354,6 +350,10 @@ export const requireAuthenticatedContext = async (req: Request, res: Response, n
             const { principal, session } = await validateChallengeSessionHeader(req);
             req.user = principal;
             req.authSession = session;
+            return next();
+        }
+        if (req.headers['x-enrollment-token']) {
+            req.user = await validateEnrollmentTokenHeader(req);
             return next();
         }
         return next(new AppError(401, 'Unauthorized: Authentication context required'));

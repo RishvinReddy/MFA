@@ -48,6 +48,7 @@ const MainApp: React.FC = () => {
         sessionStorage.removeItem('accessToken');
         sessionStorage.removeItem('sessionId');
         sessionStorage.removeItem('userId');
+        sessionStorage.removeItem('enrollmentToken');
         authFlowService.clear();
         setStage(AuthStage.LOGIN);
         navigate('/');
@@ -203,6 +204,8 @@ const MainApp: React.FC = () => {
         metrics: BehavioralMetrics
     ) => {
         try {
+            sessionStorage.removeItem('enrollmentToken');
+            sessionStorage.removeItem('accessToken');
             sessionStorage.setItem('sessionId', sessionId);
             sessionStorage.setItem('userId', userId);
             
@@ -219,6 +222,7 @@ const MainApp: React.FC = () => {
 
     const handleLogin = (accessToken: string, _refreshToken: string | undefined, user: any) => {
         // Refresh token stays exclusively in HttpOnly cookie on WEB clients; never persist in Web Storage.
+        sessionStorage.removeItem('enrollmentToken');
         sessionStorage.setItem('accessToken', accessToken);
         if (user?.id) {
             sessionStorage.setItem('userId', user.id);

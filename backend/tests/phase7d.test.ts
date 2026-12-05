@@ -160,7 +160,7 @@ describe('Phase 7D — Biometric Trust & Reliability', () => {
                     throw error;
                 }
                 
-                return { data: { passed: true, similarity: 0.95 } };
+                return { data: { passed: true, similarity: 0.95, embedding: new Array(192).fill(0.1) } };
             };
             
             (axios.request as jest.Mock).mockImplementation(mockFn);

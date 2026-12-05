@@ -23,6 +23,12 @@ let enrollmentToken = '';
 let currentRiskMock = 'LOW';
 let pythonEngineMockState = 'ONLINE';
 let facePassMock = true;
+let activeActor: 'admin' | 'userb' = 'admin';
+
+const buildFaceEmbedding = (actor: 'admin' | 'userb') =>
+    Array.from({ length: 512 }, (_, idx) => (actor === 'admin' ? (idx < 256 ? 0.2 : 0) : (idx >= 256 ? 0.2 : 0)));
+const buildVoiceEmbedding = (actor: 'admin' | 'userb') =>
+    Array.from({ length: 192 }, (_, idx) => (actor === 'admin' ? (idx < 96 ? 0.2 : 0) : (idx >= 96 ? 0.2 : 0)));
 
 // Mock the BiometricService
 sinon.stub(BiometricService, 'extractFace').callsFake(async (filePath: string, isEnrollment = false) => {
@@ -55,7 +61,7 @@ sinon.stub(BiometricService, 'extractFace').callsFake(async (filePath: string, i
         metadata: {
             liveness: true,
             antiSpoof: true,
-            rawEmbedding: Array(512).fill(0.1) // dummy embedding
+            rawEmbedding: buildFaceEmbedding(activeActor) // orthogonal per-user dummy embedding
         }
     };
 });
@@ -93,7 +99,7 @@ sinon.stub(BiometricService, 'analyzeLivenessSequence').callsFake(async (filePat
                 liveness: true,
                 antiSpoof: true,
                 challengePassed: true,
-                rawEmbedding: Array(512).fill(0.1) // Mock 512D embedding
+                rawEmbedding: buildFaceEmbedding(activeActor) // Orthogonal mock 512D embedding
             }
         };
     } else {
@@ -133,7 +139,7 @@ sinon.stub(BiometricService, 'extractVoice').callsFake(async (filePath: string) 
             liveness: true,
             antiSpoof: true,
             challengePassed: true,
-            rawEmbedding: Array(192).fill(0.1),
+            rawEmbedding: buildVoiceEmbedding(activeActor),
             rawText: "mocked phrase",
             normalizedText: "mocked phrase"
         }
@@ -165,9 +171,11 @@ describe('E2E Verification Gate - Milestone 2', () => {
     jest.setTimeout(60000);
 
     beforeAll(async () => {
-        // Create dummy files for multer
-        fs.writeFileSync(dummyImagePath, 'dummy image content');
-        fs.writeFileSync(dummyVoicePath, 'dummy voice content');
+        // Create dummy valid magic-byte files for multer + signature verification
+        const validJpegHeader = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(120, 0x01)]);
+        const validWavHeader = Buffer.concat([Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt '), Buffer.alloc(64, 0x00)]);
+        fs.writeFileSync(dummyImagePath, validJpegHeader);
+        fs.writeFileSync(dummyVoicePath, validWavHeader);
 
         // Scoped cleanup: only delete the test admin user and user b
         for (const email of ['admin@bioshield.local', 'userb@bioshield.local']) {
@@ -241,11 +249,13 @@ describe('E2E Verification Gate - Milestone 2', () => {
         expect(userCheck?.role).toBe('USER');
         expect(userCheck?.status).toBe('ENROLLMENT_REQUIRED');
 
+        activeActor = 'admin';
         const enrollRes = await request(app)
             .post('/api/biometric/register')
             .set('x-enrollment-token', primaryAdminToken)
+            .field('consentAccepted', 'true')
             .attach('face', dummyImagePath)
-            .attach('voice', dummyVoicePath);;
+            .attach('voice', dummyVoicePath);
 
         if (enrollRes.status !== 200) console.error("Enroll Failed:", enrollRes.body);
         expect(enrollRes.status).toBe(200);
@@ -346,11 +356,13 @@ describe('E2E Verification Gate - Milestone 2', () => {
         expect(initialUserB?.status).toBe('ENROLLMENT_REQUIRED');
 
         // Ensure no bleed: Enroll using ONLY the enrollmentToken
+        activeActor = 'userb';
         const enrollRes = await request(app)
             .post('/api/biometric/register')
             .set('x-enrollment-token', enrollmentToken)
+            .field('consentAccepted', 'true')
             .attach('face', dummyImagePath)
-            .attach('voice', dummyVoicePath);;
+            .attach('voice', dummyVoicePath);
 
         expect(enrollRes.status).toBe(200);
 
