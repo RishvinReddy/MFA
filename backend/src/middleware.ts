@@ -31,7 +31,7 @@ const sendCommand = async (...args: string[]) => {
     return client.call(...args);
 };
 
-class ResilientRateLimitStore {
+export class ResilientRateLimitStore {
     private redisStore: RedisStore;
     private fallbackStore: MemoryStore;
     private initOptions: any = null;

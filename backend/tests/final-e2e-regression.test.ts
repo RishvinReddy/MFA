@@ -2,6 +2,7 @@ import request from 'supertest';
 import { PrismaClient } from '@prisma/client';
 import app from '../src/index';
 import { CryptoService } from '../src/services/crypto.service';
+import { generateToken } from '../src/authUtils';
 import fs from 'fs';
 import path from 'path';
 
@@ -10,6 +11,8 @@ const prisma = new PrismaClient();
 describe('Final E2E Regression: Authentication + Boot Security Flow', () => {
     jest.setTimeout(60000);
     let testUserId: string;
+    let adminUserId: string;
+    let adminAccessToken: string;
     let validSessionId: string;
     let activeSessionId: string;
     let accessToken: string;
@@ -17,7 +20,7 @@ describe('Final E2E Regression: Authentication + Boot Security Flow', () => {
     const dummyWavPath = path.join(__dirname, 'dummy_e2e.wav');
 
     beforeAll(async () => {
-        const oldUsers = await prisma.user.findMany({ where: { email: 'e2e-final@example.com' } });
+        const oldUsers = await prisma.user.findMany({ where: { email: { in: ['e2e-final@example.com', 'e2e-final-admin@example.com'] } } });
         for (const u of oldUsers) {
             await prisma.authSession.deleteMany({ where: { userId: u.id } });
             await prisma.livenessChallenge.deleteMany({ where: { userId: u.id } });
@@ -28,6 +31,34 @@ describe('Final E2E Regression: Authentication + Boot Security Flow', () => {
             await prisma.trustEvent.deleteMany({ where: { userId: u.id } });
             await prisma.user.delete({ where: { id: u.id } });
         }
+
+        // Setup Admin for protected diagnostics routes
+        const adminUser = await prisma.user.create({
+            data: {
+                email: 'e2e-final-admin@example.com',
+                fullName: 'E2E Admin User',
+                passwordHash: 'dummy_hash',
+                role: 'ADMIN',
+                status: 'ACTIVE'
+            }
+        });
+        adminUserId = adminUser.id;
+        const adminSess = await prisma.authSession.create({
+            data: {
+                userId: adminUserId,
+                ipAddress: '127.0.0.1',
+                device: 'admin-device',
+                status: 'ACTIVE',
+                expiresAt: new Date(Date.now() + 3600_000)
+            }
+        });
+        adminAccessToken = generateToken({
+            id: adminUserId,
+            email: adminUser.email,
+            role: 'ADMIN',
+            sessionId: adminSess.id,
+            assuranceLevel: 'HIGH',
+        });
 
         // Setup User
         const user = await prisma.user.create({
@@ -40,15 +71,13 @@ describe('Final E2E Regression: Authentication + Boot Security Flow', () => {
         });
         testUserId = user.id;
 
-        const jwt = require('jsonwebtoken');
-        accessToken = jwt.sign({ userId: testUserId, role: 'USER' }, process.env.JWT_SECRET || 'fallback_secret', { expiresIn: '1h' });
-
         const session = await prisma.authSession.create({
             data: {
                 userId: testUserId,
                 ipAddress: '127.0.0.1',
                 device: 'test-device',
-                status: 'CHALLENGE_REQUIRED'
+                status: 'CHALLENGE_REQUIRED',
+                expiresAt: new Date(Date.now() + 3600_000)
             }
         });
         validSessionId = session.id;
@@ -58,12 +87,21 @@ describe('Final E2E Regression: Authentication + Boot Security Flow', () => {
                 userId: testUserId,
                 ipAddress: '127.0.0.1',
                 device: 'test-device',
-                status: 'ACTIVE'
+                status: 'ACTIVE',
+                expiresAt: new Date(Date.now() + 3600_000)
             }
         });
         activeSessionId = activeSession.id;
 
-        const dummyWav = Buffer.from("RIFF$000WAVEfmt 0000000000000000data0000" + "dummydata", "utf8");
+        accessToken = generateToken({
+            id: testUserId,
+            email: user.email,
+            role: 'USER',
+            sessionId: activeSessionId,
+            assuranceLevel: 'HIGH',
+        });
+
+        const dummyWav = Buffer.concat([Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt '), Buffer.alloc(36, 0)]);
         fs.writeFileSync(dummyWavPath, dummyWav);
 
     });
@@ -129,22 +167,22 @@ describe('Final E2E Regression: Authentication + Boot Security Flow', () => {
         if (fs.existsSync(dummyWavPath)) fs.unlinkSync(dummyWavPath);
         const { aiEventCoordinator } = require('../src/services/ai');
         await aiEventCoordinator.allTasksSettled();
-        await prisma.authSession.deleteMany({ where: { userId: testUserId } });
-        await prisma.livenessChallenge.deleteMany({ where: { userId: testUserId } });
-        await prisma.biometricProfile.deleteMany({ where: { userId: testUserId } });
-        await prisma.webAuthnCredential.deleteMany({ where: { userId: testUserId } });
-        await prisma.auditLog.deleteMany({ where: { userId: testUserId } });
-        await prisma.securityEvent.deleteMany({ where: { userId: testUserId } });
-        await prisma.trustEvent.deleteMany({ where: { userId: testUserId } });
-        if (testUserId) {
-            await prisma.user.delete({ where: { id: testUserId } });
+        for (const uid of [testUserId, adminUserId].filter(Boolean)) {
+            await prisma.authSession.deleteMany({ where: { userId: uid } });
+            await prisma.livenessChallenge.deleteMany({ where: { userId: uid } });
+            await prisma.biometricProfile.deleteMany({ where: { userId: uid } });
+            await prisma.webAuthnCredential.deleteMany({ where: { userId: uid } });
+            await prisma.auditLog.deleteMany({ where: { userId: uid } });
+            await prisma.securityEvent.deleteMany({ where: { userId: uid } });
+            await prisma.trustEvent.deleteMany({ where: { userId: uid } });
+            await prisma.user.delete({ where: { id: uid } });
         }
         await prisma.$disconnect();
     });
 
     // --- BOOT SECURITY & HOST EVIDENCE ---
     it('1. Boot Security loads with Real OS telemetry (No fabricated claims)', async () => {
-        const res = await request(app).get('/api/system-boot');
+        const res = await request(app).get('/api/system-boot').set('Authorization', `Bearer ${adminAccessToken}`);
         expect(res.status).toBe(200);
         expect(res.body.security).toHaveProperty('secureBoot');
         expect(res.body.security).toHaveProperty('defender');
@@ -153,7 +191,7 @@ describe('Final E2E Regression: Authentication + Boot Security Flow', () => {
     });
 
     it('2. Persistence discovery inventory loads consistently', async () => {
-        const res = await request(app).get('/api/system-persistence');
+        const res = await request(app).get('/api/system-persistence').set('Authorization', `Bearer ${adminAccessToken}`);
         expect(res.status).toBe(200);
         expect(res.body).toHaveProperty('findings');
         expect(Array.isArray(res.body.findings)).toBe(true);
@@ -161,7 +199,7 @@ describe('Final E2E Regression: Authentication + Boot Security Flow', () => {
     });
 
     it('3. File inspection classifications match backend evidence', async () => {
-        const res = await request(app).get('/api/system-persistence');
+        const res = await request(app).get('/api/system-persistence').set('Authorization', `Bearer ${adminAccessToken}`);
         const findings = res.body.findings;
         const validClasses = ['SIGNED / VERIFIED', 'UNVERIFIED', 'MISSING_FILE', 'SUSPICIOUS'];
         findings.forEach((f: any) => {
@@ -174,7 +212,7 @@ describe('Final E2E Regression: Authentication + Boot Security Flow', () => {
     let voiceChallenges: string[] = [];
     it('4. Voice enrollment — fresh challenge generates correctly', async () => {
         const res = await request(app).post('/api/auth/generate-challenge?type=VOICE')
-            .set('Authorization', `Bearer ${accessToken}`).set('x-session-id', validSessionId);
+            .set('x-session-id', validSessionId);
         expect(res.status).toBe(200);
         expect(res.body.challengeId).toBeDefined();
         voiceChallenges.push(res.body.challengeId);
@@ -184,7 +222,7 @@ describe('Final E2E Regression: Authentication + Boot Security Flow', () => {
         const challenges = new Set();
         for (let i = 0; i < 5; i++) {
             const res = await request(app).post('/api/auth/generate-challenge?type=VOICE')
-                .set('Authorization', `Bearer ${accessToken}`).set('x-session-id', validSessionId);
+                .set('x-session-id', validSessionId);
             challenges.add(res.body.challengeId);
         }
         expect(challenges.size).toBe(5); // 5 distinct challenges
@@ -192,7 +230,7 @@ describe('Final E2E Regression: Authentication + Boot Security Flow', () => {
 
     it('6. Voice retry clears consumed challenge and fetches fresh', async () => {
         const ch = await request(app).post('/api/auth/generate-challenge?type=VOICE')
-            .set('Authorization', `Bearer ${accessToken}`).set('x-session-id', validSessionId);
+            .set('x-session-id', validSessionId);
         const firstId = ch.body.challengeId;
         
         // Consume it
@@ -200,7 +238,7 @@ describe('Final E2E Regression: Authentication + Boot Security Flow', () => {
         
         // Retry logic on client gets a new challenge
         const ch2 = await request(app).post('/api/auth/generate-challenge?type=VOICE')
-            .set('Authorization', `Bearer ${accessToken}`).set('x-session-id', validSessionId);
+            .set('x-session-id', validSessionId);
         const secondId = ch2.body.challengeId;
         
         expect(firstId).not.toEqual(secondId);
@@ -208,16 +246,16 @@ describe('Final E2E Regression: Authentication + Boot Security Flow', () => {
 
     it('7. Voice double-click prevents multiple submissions', async () => {
         const ch = await request(app).post('/api/auth/generate-challenge?type=VOICE')
-            .set('Authorization', `Bearer ${accessToken}`).set('x-session-id', validSessionId);
+            .set('x-session-id', validSessionId);
         await prisma.livenessChallenge.update({ where: { id: ch.body.challengeId }, data: { sequence: JSON.stringify(["mocked phrase"]) } });
 
         // Simulate concurrent POSTs
         const p1 = request(app).post('/api/biometric/verify')
-            .set('Authorization', `Bearer ${accessToken}`).set('x-session-id', validSessionId)
+            .set('x-session-id', validSessionId)
             .field('challengeId', ch.body.challengeId).field('nonce', ch.body.nonce).attach('voice', dummyWavPath);
         
         const p2 = request(app).post('/api/biometric/verify')
-            .set('Authorization', `Bearer ${accessToken}`).set('x-session-id', validSessionId)
+            .set('x-session-id', validSessionId)
             .field('challengeId', ch.body.challengeId).field('nonce', ch.body.nonce).attach('voice', dummyWavPath);
 
         const [res1, res2] = await Promise.all([p1, p2]);
@@ -234,11 +272,11 @@ describe('Final E2E Regression: Authentication + Boot Security Flow', () => {
 
     it('8. Voice authentication — genuine speaker accepted', async () => {
         const ch = await request(app).post('/api/auth/generate-challenge?type=VOICE')
-            .set('Authorization', `Bearer ${accessToken}`).set('x-session-id', validSessionId);
+            .set('x-session-id', validSessionId);
         await prisma.livenessChallenge.update({ where: { id: ch.body.challengeId }, data: { sequence: JSON.stringify(["mocked phrase"]) } });
 
         const res = await request(app).post('/api/biometric/verify')
-            .set('Authorization', `Bearer ${accessToken}`).set('x-session-id', validSessionId)
+            .set('x-session-id', validSessionId)
             .field('challengeId', ch.body.challengeId).field('nonce', ch.body.nonce).attach('voice', dummyWavPath);
         
         expect(res.status).toBe(200);
@@ -257,11 +295,11 @@ describe('Final E2E Regression: Authentication + Boot Security Flow', () => {
         });
 
         const ch = await request(app).post('/api/auth/generate-challenge?type=VOICE')
-            .set('Authorization', `Bearer ${accessToken}`).set('x-session-id', validSessionId);
+            .set('x-session-id', validSessionId);
         await prisma.livenessChallenge.update({ where: { id: ch.body.challengeId }, data: { sequence: JSON.stringify(["mocked phrase"]) } });
 
         const res = await request(app).post('/api/biometric/verify')
-            .set('Authorization', `Bearer ${accessToken}`).set('x-session-id', validSessionId)
+            .set('x-session-id', validSessionId)
             .field('challengeId', ch.body.challengeId).field('nonce', ch.body.nonce).attach('voice', dummyWavPath);
         
         // While evidence is 'FAIL', the endpoint in Phase 3A might still return 200 but evidence shows failure.
@@ -273,11 +311,11 @@ describe('Final E2E Regression: Authentication + Boot Security Flow', () => {
 
     it('10. Voice wrong phrase rejected', async () => {
         const ch = await request(app).post('/api/auth/generate-challenge?type=VOICE')
-            .set('Authorization', `Bearer ${accessToken}`).set('x-session-id', validSessionId);
+            .set('x-session-id', validSessionId);
         await prisma.livenessChallenge.update({ where: { id: ch.body.challengeId }, data: { sequence: JSON.stringify(["wrong phrase expected"]) } });
 
         const res = await request(app).post('/api/biometric/verify')
-            .set('Authorization', `Bearer ${accessToken}`).set('x-session-id', validSessionId)
+            .set('x-session-id', validSessionId)
             .field('challengeId', ch.body.challengeId).field('nonce', ch.body.nonce).attach('voice', dummyWavPath);
         
         expect(res.status).toBe(200);
@@ -287,16 +325,16 @@ describe('Final E2E Regression: Authentication + Boot Security Flow', () => {
 
     it('11. Voice replay rejected', async () => {
         const ch = await request(app).post('/api/auth/generate-challenge?type=VOICE')
-            .set('Authorization', `Bearer ${accessToken}`).set('x-session-id', validSessionId);
+            .set('x-session-id', validSessionId);
         await prisma.livenessChallenge.update({ where: { id: ch.body.challengeId }, data: { sequence: JSON.stringify(["mocked phrase"]) } });
 
         await request(app).post('/api/biometric/verify')
-            .set('Authorization', `Bearer ${accessToken}`).set('x-session-id', validSessionId)
+            .set('x-session-id', validSessionId)
             .field('challengeId', ch.body.challengeId).field('nonce', ch.body.nonce).attach('voice', dummyWavPath);
         
         // Replay attempt
         const replayRes = await request(app).post('/api/biometric/verify')
-            .set('Authorization', `Bearer ${accessToken}`).set('x-session-id', validSessionId)
+            .set('x-session-id', validSessionId)
             .field('challengeId', ch.body.challengeId).field('nonce', ch.body.nonce).attach('voice', dummyWavPath);
         
         expect(replayRes.status).toBe(200);

@@ -631,8 +631,8 @@ export const continuousVerify = async (req: Request, res: Response, next: NextFu
             throw new AppError(401, 'Unauthorized: Missing user context or session identifier');
         }
 
-        // 1. Verify active session in DB
-        const session = await prisma.authSession.findUnique({ where: { id: sessionId } });
+        // 1. Verify active session (prefer pre-touch req.authSession from requireActiveSession so updatedAt reflects prior heartbeat)
+        const session = req.authSession || (await prisma.authSession.findUnique({ where: { id: sessionId } }));
         if (!session || !session.isActive || session.status === 'TERMINATED' || session.status === 'LOCKED') {
             throw new AppError(403, `Forbidden: Active session required. Current state: ${session?.status || 'TERMINATED'}`);
         }

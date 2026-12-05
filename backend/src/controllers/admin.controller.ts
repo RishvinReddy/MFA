@@ -166,7 +166,28 @@ export const getSessions = async (req: Request, res: Response, next: NextFunctio
     try {
         const sessions = await prisma.authSession.findMany({
             where: { status: 'ACTIVE' },
-            include: { user: { select: { email: true } } }
+            orderBy: { createdAt: 'desc' },
+            select: {
+                id: true,
+                userId: true,
+                status: true,
+                isActive: true,
+                clientType: true,
+                device: true,
+                deviceId: true,
+                deviceName: true,
+                ipAddress: true,
+                userAgent: true,
+                authMethod: true,
+                riskLevel: true,
+                trustState: true,
+                lastAuthenticatedAt: true,
+                lastActivityAt: true,
+                expiresAt: true,
+                createdAt: true,
+                updatedAt: true,
+                user: { select: { email: true, role: true } },
+            },
         });
         res.json({ success: true, data: sessions });
     } catch (err) {
@@ -174,17 +195,57 @@ export const getSessions = async (req: Request, res: Response, next: NextFunctio
     }
 };
 
+async function assertCanManageTargetUser(req: Request, targetUserId: string, actionLabel: string) {
+    if (!targetUserId || typeof targetUserId !== 'string') {
+        return { errorStatus: 400, errorMessage: 'Valid target user ID required' };
+    }
+    const target = await prisma.user.findUnique({
+        where: { id: targetUserId },
+        select: { id: true, role: true, status: true },
+    });
+    if (!target) {
+        return { errorStatus: 404, errorMessage: 'Target user not found' };
+    }
+    const actorRole = req.user?.role;
+    if (target.role === 'PRIMARY_ADMIN' && actorRole !== 'PRIMARY_ADMIN') {
+        return { errorStatus: 403, errorMessage: `Forbidden: Only PRIMARY_ADMIN can ${actionLabel} a Primary Administrator` };
+    }
+    if (target.role === 'ADMIN' && target.id !== req.user?.id && actorRole !== 'PRIMARY_ADMIN') {
+        return { errorStatus: 403, errorMessage: `Forbidden: Only PRIMARY_ADMIN can ${actionLabel} another Administrator` };
+    }
+    return { target };
+}
+
 export const revokeSession = async (req: Request, res: Response, next: NextFunction) => {
     try {
         const { id } = req.params;
+        const targetSession = await prisma.authSession.findUnique({
+            where: { id },
+            select: { id: true, userId: true, user: { select: { role: true } } },
+        });
+        if (!targetSession) {
+            return res.status(404).json({ success: false, message: 'Session not found' });
+        }
+        const actorRole = req.user?.role;
+        if (targetSession.user.role === 'PRIMARY_ADMIN' && actorRole !== 'PRIMARY_ADMIN') {
+            return res.status(403).json({ success: false, message: 'Forbidden: Only PRIMARY_ADMIN can revoke Primary Administrator sessions' });
+        }
+        if (targetSession.user.role === 'ADMIN' && targetSession.userId !== req.user?.id && actorRole !== 'PRIMARY_ADMIN') {
+            return res.status(403).json({ success: false, message: 'Forbidden: Only PRIMARY_ADMIN can revoke another Administrator session' });
+        }
+
         await prisma.authSession.update({
             where: { id },
             data: { status: 'TERMINATED', isActive: false, revokedAt: new Date(), refreshTokenHash: null }
         });
+        await prisma.refreshToken.updateMany({
+            where: { sessionId: id, revokedAt: null },
+            data: { revokedAt: new Date(), revokeReason: 'ADMIN_REVOKED_SESSION' }
+        });
         await logEvent({
             action: 'ADMIN_REVOKED_SESSION',
             userId: req.user?.id,
-            metadata: { sessionId: id }
+            metadata: { sessionId: id, targetUserId: targetSession.userId }
         });
         res.json({ success: true, message: 'Session revoked' });
     } catch (err) {
@@ -211,9 +272,13 @@ export const disableUser = async (req: Request, res: Response, next: NextFunctio
         if (req.user?.id === id) {
             return res.status(403).json({ success: false, message: 'Forbidden: Administrators cannot disable their own account' });
         }
+        const check = await assertCanManageTargetUser(req, id, 'modify');
+        if (check.errorStatus) {
+            return res.status(check.errorStatus).json({ success: false, message: check.errorMessage });
+        }
 
         let status = 'DISABLED';
-        if (req.body.isActive !== undefined && req.body.isActive) {
+        if (req.body?.isActive !== undefined && req.body?.isActive) {
             status = 'ACTIVE';
         }
 
@@ -245,6 +310,10 @@ export const disableUser = async (req: Request, res: Response, next: NextFunctio
 export const enableUser = async (req: Request, res: Response, next: NextFunction) => {
     try {
         const { id } = req.params;
+        const check = await assertCanManageTargetUser(req, id, 'enable');
+        if (check.errorStatus) {
+            return res.status(check.errorStatus).json({ success: false, message: check.errorMessage });
+        }
         await prisma.user.update({
             where: { id },
             data: { status: 'ACTIVE' }
@@ -265,6 +334,10 @@ export const forceLogout = async (req: Request, res: Response, next: NextFunctio
         const { id } = req.params;
         if (req.user?.id === id) {
             return res.status(403).json({ success: false, message: 'Forbidden: Use /api/auth/logout to end your own session' });
+        }
+        const check = await assertCanManageTargetUser(req, id, 'force-logout');
+        if (check.errorStatus) {
+            return res.status(check.errorStatus).json({ success: false, message: check.errorMessage });
         }
         await prisma.authSession.updateMany({
             where: { userId: id, status: { in: ['ACTIVE', 'CHALLENGE_REQUIRED', 'FACE_VERIFIED', 'VOICE_VERIFIED', 'STEP_UP_REQUIRED', 'RESTRICTED'] } },
@@ -290,8 +363,9 @@ export const forceLogout = async (req: Request, res: Response, next: NextFunctio
 export const resetMfa = async (req: Request, res: Response, next: NextFunction) => {
     try {
         const { id } = req.params;
-        if (!id || typeof id !== 'string') {
-            return res.status(400).json({ success: false, message: 'Valid target user ID required' });
+        const check = await assertCanManageTargetUser(req, id, 'reset MFA on');
+        if (check.errorStatus) {
+            return res.status(check.errorStatus).json({ success: false, message: check.errorMessage });
         }
 
         await prisma.$transaction(async (tx) => {

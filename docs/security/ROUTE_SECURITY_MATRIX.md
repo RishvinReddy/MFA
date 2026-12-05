@@ -80,8 +80,8 @@
 
 | Method & Path | Authentication | Authorization / Middleware | Security Controls |
 | :--- | :--- | :--- | :--- |
-| `GET /api/admin/overview`, `users`, `sessions`, `audit`, `system-health`, `metrics`, `ai-telemetry`, `POST /stats` | `requireActiveSession` | `requireAdministrator` (`ADMIN`/`PRIMARY_ADMIN`) | Live DB/Redis/Biometric checks in `system-health`, non-PII counters in `/metrics` |
-| `POST /api/admin/users`, `DELETE /session/:id`, `PATCH /user/:id/*`, `POST /user/:id/*` | `requireActiveSession` | `requireAdministrator` + `requirePrivilegedAction` | Role escalation lock (`PRIMARY_ADMIN` only for `ADMIN`), self-lockout protection |
+| `GET /api/admin/overview`, `users`, `sessions`, `audit`, `system-health`, `metrics`, `ai-telemetry`, `POST /stats` | `requireActiveSession` | `requireAdministrator` (`ADMIN`/`PRIMARY_ADMIN`) | Live DB/Redis/Biometric checks in `system-health`, non-PII counters in `/metrics`, `sessions` strips `refreshTokenHash` |
+| `POST /api/admin/users`, `DELETE /session/:id`, `PATCH /user/:id/*`, `POST /user/:id/*` | `requireActiveSession` | `requireAdministrator` + `requirePrivilegedAction` | Role escalation & hierarchy lock (`PRIMARY_ADMIN` required to manage `ADMIN`/`PRIMARY_ADMIN`), `404` on unknown targets, self-lockout protection |
 | `GET /api/system-boot` & `/api/system-persistence` | `requireActiveSession` | `requireAdministrator` | Host diagnostics restricted strictly to administrators |
 | `GET /api/ai/health` | Public | None | Ollama availability check (model name/reachability only) |
 | `POST /api/ai/chat` | `requireAuthenticatedContext` | `apiLimiter`, authenticated user/session | Isolated read-only user context; bounded Ollama timeout |

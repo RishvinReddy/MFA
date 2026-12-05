@@ -60,7 +60,8 @@ async function runContinuousAuthTests() {
                 status: "ACTIVE",
                 isActive: true,
                 isSuccessful: true,
-                trustState: "TRUSTED"
+                trustState: "TRUSTED",
+                expiresAt: new Date(Date.now() + 3600_000)
             }
         });
     };
@@ -142,9 +143,16 @@ async function runContinuousAuthTests() {
         assert.strictEqual(res.body.action, 'LOCK');
     });
 
-    // Create dummy face file for multer upload
+    // Create valid >=64-byte JPEG fixture for multer upload + magic-byte validation
     const dummyFilePath = path.join(__dirname, 'temp_face_continuous.jpg');
-    fs.writeFileSync(dummyFilePath, 'dummy jpeg data');
+    fs.writeFileSync(
+        dummyFilePath,
+        Buffer.concat([
+            Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]),
+            Buffer.alloc(128, 0),
+            Buffer.from([0xff, 0xd9]),
+        ])
+    );
 
     // Test 5: Active session heartbeat with User A's face frame returns ACTIVE status
     await run("5. Active session heartbeat with User A's face frame returns ACTIVE status", async () => {
@@ -227,8 +235,8 @@ async function runContinuousAuthTests() {
         }
     });
 
-    // Test 7: Active session heartbeat with missing face (insufficient data) returns CHALLENGE_REQUIRED
-    await run("7. Active session heartbeat with missing face (insufficient data) returns CHALLENGE_REQUIRED", async () => {
+    // Test 7: Active session heartbeat with single operational missing face triggers ELEVATED_RISK (Checkpoint 4 policy)
+    await run("7. Active session heartbeat with missing face (insufficient data) escalates continuousState to ELEVATED_RISK", async () => {
         const session = await createSession();
         const token = generateToken({ id: user.id, email: user.email, role: user.role, sessionId: session.id } as any);
 
@@ -256,8 +264,9 @@ async function runContinuousAuthTests() {
                 .attach('face', dummyFilePath);
 
             assert.strictEqual(res.status, 200);
-            assert.strictEqual(res.body.sessionStatus, 'CHALLENGE_REQUIRED');
-            assert.strictEqual(res.body.action, 'REQUIRE_MFA');
+            assert.strictEqual(res.body.sessionStatus, 'ACTIVE');
+            assert.strictEqual(res.body.continuousState, 'ELEVATED_RISK');
+            assert.strictEqual(res.body.action, 'OBSERVE');
         } finally {
             BiometricService.extractFace = originalExtractFace;
         }

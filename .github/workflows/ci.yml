@@ -39,9 +39,8 @@ jobs:
       - name: Install backend dependencies
         run: npm ci
 
-      - name: Audit backend npm dependencies
-        continue-on-error: true
-        run: npm audit --audit-level=high
+      - name: Enforce backend production dependency audit gate
+        run: node scripts/audit-gate.js
 
       - name: Generate Prisma client and validate clean migration chain
         run: |
@@ -53,15 +52,22 @@ jobs:
           npx tsc --noEmit
           npm run build
 
-      - name: Run unit, P0, Checkpoint 3, Checkpoint 4 & Checkpoint 5 security tests
+      - name: Run unit, P0, Checkpoint 3-6 & recovered regression suites
         run: |
           npx jest \
+            tests/checkpoint6-api-security.regression.test.ts \
             tests/checkpoint5-infra-e2e.regression.test.ts \
             tests/checkpoint4-biometrics.regression.test.ts \
             tests/checkpoint3-lifecycle.regression.test.ts \
             tests/checkpoint3-webauthn.regression.test.ts \
             tests/security-bootstrap.regression.test.ts \
             tests/security-p0.regression.test.ts \
+            tests/phase8h.test.ts \
+            tests/voice-verification.test.ts \
+            tests/continuous-auth.test.ts \
+            tests/phase5.test.ts \
+            tests/phase6.test.ts \
+            tests/final-e2e-regression.test.ts \
             tests/services/similarity.test.ts \
             tests/rate-limiter.test.ts \
             tests/cache.service.test.ts \
@@ -94,8 +100,7 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Audit frontend npm dependencies
-        continue-on-error: true
+      - name: Audit frontend npm dependencies (fail on high/critical)
         run: npm audit --audit-level=high
 
       - name: Typecheck & build frontend production bundle
@@ -140,3 +145,59 @@ jobs:
         run: |
           python -m unittest tests/test_biometric_service.py -v
           python eval_biometric_protocol.py --synthetic-sanity
+
+  redis-integration-tests:
+    name: Live Authenticated Redis Integration & Resilience Tests
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7-alpine
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 6379:6379
+    defaults:
+      run:
+        working-directory: bioshield-mfa-2025 v9 31 july/backend
+    env:
+      NODE_ENV: test
+      REDIS_AVAILABLE: "true"
+      REDIS_URL: "redis://:bioshield_ci_redis_pass@127.0.0.1:6379"
+      DATABASE_URL: file:./prisma/ci_redis_test.db
+      JWT_SECRET: ci_test_jwt_secret_0123456789abcdef0123456789abcdef
+      REFRESH_SECRET: ci_test_refresh_secret_0123456789abcdef01234567
+      MASTER_KEY_HEX: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      BIOMETRIC_KEY: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+      BIOMETRIC_SERVICE_URL: http://127.0.0.1:5000
+      BIOMETRIC_API_KEY: ci_test_biometric_api_key_0123456789abcdef
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure authenticated Redis password
+        run: |
+          docker exec $(docker ps -qf "ancestor=redis:7-alpine") redis-cli CONFIG SET requirepass bioshield_ci_redis_pass || true
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: bioshield-mfa-2025 v9 31 july/backend/package-lock.json
+
+      - name: Install backend dependencies & migrate clean DB
+        run: |
+          npm ci
+          npx prisma generate
+          npx prisma migrate deploy
+
+      - name: Run Redis integration, rate limiter, and outage resilience tests
+        run: |
+          npx jest \
+            tests/integration/redis.test.ts \
+            tests/integration/redis-rate-limiter.test.ts \
+            tests/integration/redis-resilience.test.ts \
+            --runInBand --forceExit

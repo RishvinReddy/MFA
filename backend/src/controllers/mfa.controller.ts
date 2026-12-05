@@ -415,7 +415,9 @@ export const verifyLoginTotp = async (req: Request, res: Response) => {
         }
 
         const record = await prisma.totpSecret.findUnique({ where: { userId } });
-        if (!record) return res.status(400).json({ success: false, message: 'MFA not set up' });
+        if (!record || !record.enabled || record.revokedAt) {
+            return res.status(400).json({ success: false, message: 'TOTP MFA not set up or has been revoked' });
+        }
 
         const check = await verifyAndConsumeTotpStep(record, token);
         if (!check.valid) {

@@ -6,8 +6,11 @@ const testIfRedis = REDIS_AVAILABLE ? describe : describe.skip;
 
 testIfRedis('Redis Integration Tests', () => {
     beforeAll(async () => {
-        // Wait for Redis connection to stabilize if testing against real Redis
-        await new Promise(resolve => setTimeout(resolve, 500));
+        // Wait for Redis connection & authentication handshake to stabilize
+        const deadline = Date.now() + 5000;
+        while (!cacheService.isConnected && Date.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, 100));
+        }
     });
 
     afterAll(async () => {

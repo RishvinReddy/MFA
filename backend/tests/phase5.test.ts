@@ -53,7 +53,8 @@ async function runPhase5Tests() {
                 status: "ACTIVE",
                 isActive: true,
                 isSuccessful: true,
-                trustState: "TRUSTED"
+                trustState: "TRUSTED",
+                expiresAt: new Date(Date.now() + 3600_000)
             }
         });
     };
@@ -67,7 +68,7 @@ async function runPhase5Tests() {
     // Test 2: Vault with invalid/terminated session
     await run("2. Vault access with terminated session fails", async () => {
         const session = await prisma.authSession.create({
-            data: { userId: user.id, status: 'TERMINATED', isActive: false, ipAddress: "127.0.0.1", device: "test", isSuccessful: true, trustState: 'TRUSTED' }
+            data: { userId: user.id, status: 'TERMINATED', isActive: false, ipAddress: "127.0.0.1", device: "test", isSuccessful: true, trustState: 'TRUSTED', expiresAt: new Date(Date.now() + 3600_000) }
         });
         const token = generateToken({ id: user.id, email: user.email, role: user.role, sessionId: session.id } as any);
         const res = await request(app).post('/api/vault/decrypt')
@@ -114,15 +115,15 @@ async function runPhase5Tests() {
         assert.strictEqual(res.body.action, 'STEP_UP_REQUIRED');
     });
 
-    // Test 5: Vault with RESTRICT
-    await run("5. Vault access when Risk is HIGH and no factors available triggers RESTRICT", async () => {
+    // Test 5: Vault with HIGH risk / RESTRICTED trust mandates step-up MFA (Checkpoint 4 adaptive policy)
+    await run("5. Vault access when Risk is HIGH and trustState is RESTRICTED mandates STEP_UP_REQUIRED", async () => {
         const session = await createSession();
         const token = generateToken({ id: user.id, email: user.email, role: user.role, sessionId: session.id } as any);
         
-        // Temporarily delete biometric profile so no factors are available
+        // Temporarily delete biometric profile so biometric factors are absent
         await prisma.biometricProfile.delete({ where: { userId: user.id } });
 
-        // Update session to HIGH risk
+        // Update session to HIGH risk / RESTRICTED trust state
         await prisma.authSession.update({
             where: { id: session.id },
             data: { riskLevel: 'HIGH', trustState: 'RESTRICTED' }
@@ -134,7 +135,7 @@ async function runPhase5Tests() {
             .send({ documentId: "test-doc" });
 
         assert.strictEqual(res.status, 403);
-        assert.strictEqual(res.body.action, 'RESTRICT');
+        assert.strictEqual(res.body.action, 'STEP_UP_REQUIRED');
         
         // Restore biometric profile for next test
         await prisma.biometricProfile.create({

@@ -51,14 +51,14 @@ describe('Phase 3A Voice Verification Pipeline', () => {
                 userId: testUserId,
                 ipAddress: '127.0.0.1',
                 device: 'test-device',
-                status: 'CHALLENGE_REQUIRED'
+                status: 'CHALLENGE_REQUIRED',
+                expiresAt: new Date(Date.now() + 3600_000)
             }
         });
         validSessionId = session.id;
 
-        // Generate mock WAV files using Node.js instead of Python
-        // A minimal valid 44-byte WAV header + a little dummy data
-        const dummyWav = Buffer.from("RIFF$000WAVEfmt 0000000000000000data0000" + "dummydata", "utf8");
+        // A minimal valid 52-byte WAV header + PCM payload
+        const dummyWav = Buffer.concat([Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt '), Buffer.alloc(36, 0)]);
         fs.writeFileSync(dummyEnrollPath, dummyWav);
         fs.writeFileSync(dummyVerifySamePath, dummyWav);
         fs.writeFileSync(dummyVerifyDiffPath, dummyWav);
@@ -86,11 +86,16 @@ describe('Phase 3A Voice Verification Pipeline', () => {
             }
         });
 
-        // Enroll first
+        // Enroll first (explicit consent required since Checkpoint 4)
         await request(app)
             .post('/api/biometric/register')
             .set('x-enrollment-token', enrollmentToken)
-            .attach('voice', dummyEnrollPath);
+            .field('consentAccepted', 'true')
+            .attach('voice', dummyEnrollPath)
+            .expect(200);
+
+        // Mark account ACTIVE after voice enrollment for login challenge verification tests
+        await prisma.user.update({ where: { id: testUserId }, data: { status: 'ACTIVE' } });
     });
 
     afterAll(async () => {
@@ -146,7 +151,7 @@ describe('Phase 3A Voice Verification Pipeline', () => {
     });
 
     it('4. Live ECAPA embedding is generated and 5. Same speaker produces a similarity score', async () => {
-        const chRes = await request(app).post('/api/auth/generate-challenge?type=VOICE').set('Authorization', `Bearer ${accessToken}`).set('x-session-id', validSessionId);
+        const chRes = await request(app).post('/api/auth/generate-challenge?type=VOICE').set('x-session-id', validSessionId);
         if (chRes.status !== 200) console.log('CHALLENGE ERROR:', chRes.body);
         await prisma.livenessChallenge.update({ where: { id: chRes.body.challengeId }, data: { sequence: JSON.stringify(["mocked phrase"]) } });
 
@@ -174,7 +179,6 @@ describe('Phase 3A Voice Verification Pipeline', () => {
 
         const res = await request(app)
             .post('/api/biometric/verify')
-            .set('Authorization', `Bearer ${accessToken}`)
             .set('x-session-id', validSessionId)
             .field('challengeId', chRes.body.challengeId)
             .field('nonce', chRes.body.nonce)
@@ -191,7 +195,7 @@ describe('Phase 3A Voice Verification Pipeline', () => {
     }, 15000);
 
     it('6. Different speaker produces a similarity score', async () => {
-        const chRes = await request(app).post('/api/auth/generate-challenge?type=VOICE').set('Authorization', `Bearer ${accessToken}`).set('x-session-id', validSessionId);
+        const chRes = await request(app).post('/api/auth/generate-challenge?type=VOICE').set('x-session-id', validSessionId);
         await prisma.livenessChallenge.update({ where: { id: chRes.body.challengeId }, data: { sequence: JSON.stringify(["mocked phrase"]) } });
 
         // Force a low-similarity embedding for the impostor test since synthetic sine waves may cluster near the origin in ECAPA
@@ -219,7 +223,6 @@ describe('Phase 3A Voice Verification Pipeline', () => {
         });
         const res = await request(app)
             .post('/api/biometric/verify')
-            .set('Authorization', `Bearer ${accessToken}`)
             .set('x-session-id', validSessionId)
             .field('challengeId', chRes.body.challengeId)
             .field('nonce', chRes.body.nonce)
@@ -239,12 +242,11 @@ describe('Phase 3A Voice Verification Pipeline', () => {
         const oldVoiceTemplate = profile!.voiceTemplate;
         await prisma.biometricProfile.update({ where: { userId: testUserId }, data: { voiceTemplate: null } });
 
-        const chRes = await request(app).post('/api/auth/generate-challenge?type=VOICE').set('Authorization', `Bearer ${accessToken}`).set('x-session-id', validSessionId);
+        const chRes = await request(app).post('/api/auth/generate-challenge?type=VOICE').set('x-session-id', validSessionId);
         await prisma.livenessChallenge.update({ where: { id: chRes.body.challengeId }, data: { sequence: JSON.stringify(["mocked phrase"]) } });
 
         const res = await request(app)
             .post('/api/biometric/verify')
-            .set('Authorization', `Bearer ${accessToken}`)
             .set('x-session-id', validSessionId)
             .field('challengeId', chRes.body.challengeId)
             .field('nonce', chRes.body.nonce)
@@ -263,12 +265,11 @@ describe('Phase 3A Voice Verification Pipeline', () => {
         const oldVoiceTemplate = profile!.voiceTemplate;
         await prisma.biometricProfile.update({ where: { userId: testUserId }, data: { voiceTemplate: "v1:gcm:invalid:data" } });
 
-        const chRes = await request(app).post('/api/auth/generate-challenge?type=VOICE').set('Authorization', `Bearer ${accessToken}`).set('x-session-id', validSessionId);
+        const chRes = await request(app).post('/api/auth/generate-challenge?type=VOICE').set('x-session-id', validSessionId);
         await prisma.livenessChallenge.update({ where: { id: chRes.body.challengeId }, data: { sequence: JSON.stringify(["mocked phrase"]) } });
 
         const res = await request(app)
             .post('/api/biometric/verify')
-            .set('Authorization', `Bearer ${accessToken}`)
             .set('x-session-id', validSessionId)
             .field('challengeId', chRes.body.challengeId)
             .field('nonce', chRes.body.nonce)

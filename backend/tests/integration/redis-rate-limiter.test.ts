@@ -1,7 +1,7 @@
 process.env.JWT_SECRET = 'test_secret';
 import request from 'supertest';
 import express from 'express';
-import { loginLimiter } from '../../src/middleware';
+import { loginLimiter, loginLimiterStore } from '../../src/middleware';
 import { cacheService } from '../../src/services/cache.service';
 
 // Ensure the real rate-limit-redis is used, not the __mocks__ version
@@ -20,8 +20,12 @@ const describeIfRedis = REDIS_AVAILABLE ? describe : describe.skip;
 
 describeIfRedis('Rate Limiter - Real Redis Integration', () => {
     beforeAll(async () => {
-        // Wait a brief moment to ensure cacheService has connected to the real Redis instance
-        await new Promise(resolve => setTimeout(resolve, 500));
+        const deadline = Date.now() + 5000;
+        while (!cacheService.isConnected && Date.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, 100));
+        }
+        await cacheService.invalidatePrefix('bioshield:rl:');
+        await loginLimiterStore.resetAll();
     });
 
     afterAll(async () => {

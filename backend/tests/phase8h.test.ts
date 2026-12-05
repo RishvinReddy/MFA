@@ -10,7 +10,9 @@ jest.mock('../src/services/biometric.service', () => ({
         analyzeLivenessSequence: jest.fn(),
         extractFace: jest.fn(),
         enrollVoice: jest.fn(),
-        verifyVoice: jest.fn()
+        verifyVoice: jest.fn(),
+        validateUploadedFile: jest.fn().mockReturnValue({ valid: true }),
+        isValidEmbedding: jest.fn((v: any, dim: number) => Array.isArray(v) && v.length === dim),
     }
 }));
 
@@ -24,7 +26,8 @@ describe('Phase 8H: Liveness Challenge and Multi-frame Validation', () => {
         const user = await prisma.user.create({
             data: {
                 email: `test-8h-${Date.now()}@example.com`,
-                passwordHash: 'hashed_password'
+                passwordHash: 'hashed_password',
+                status: 'ACTIVE'
             }
         });
         userId = user.id;
@@ -65,7 +68,9 @@ describe('Phase 8H: Liveness Challenge and Multi-frame Validation', () => {
         await request(app)
             .post('/api/biometric/register')
             .set('x-enrollment-token', token)
-            .attach('face', Buffer.from('dummy image'), 'face.jpg');
+            .field('consentAccepted', 'true')
+            .attach('face', Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9]), 'face.jpg')
+            .expect(200);
     });
 
     afterAll(async () => {

@@ -65,7 +65,8 @@ async function runPhase6Tests() {
                 status: "ACTIVE",
                 isActive: true,
                 isSuccessful: true,
-                trustState: "TRUSTED"
+                trustState: "TRUSTED",
+                expiresAt: new Date(Date.now() + 3600_000)
             }
         });
         const token = generateToken({ id: userId, email: role === "ADMIN" ? adminEmail : userEmail, role, sessionId: session.id } as any);

@@ -1,0 +1,1125 @@
+openapi: 3.0.3
+info:
+  title: BioShield MFA Unified Authentication API
+  version: 1.2.0
+  description: >
+    Shared authentication, MFA, WebAuthn, biometric, continuous-verification, and
+    administration contract for Web, Desktop, Chrome Extension, Android, and iOS clients.
+servers:
+  - url: http://localhost:8080
+    description: Local development backend
+  - url: https://auth.example.com
+    description: Production HTTPS deployment
+
+tags:
+  - name: Health
+  - name: Auth & Sessions
+  - name: MFA & Recovery
+  - name: WebAuthn Passkeys
+  - name: Biometrics & Consent
+  - name: Admin & Telemetry
+  - name: AI, Forensics & Vault
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Short-lived (15m) HS256 JWT issued upon completing login/MFA.
+    ChallengeSessionId:
+      type: apiKey
+      in: header
+      name: x-session-id
+      description: Pre-JWT intermediate challenge session ID returned by /api/auth/login.
+    EnrollmentToken:
+      type: apiKey
+      in: header
+      name: x-enrollment-token
+      description: Single-use enrollment or recovery re-enrollment token.
+    BootstrapToken:
+      type: apiKey
+      in: header
+      name: x-bootstrap-token
+      description: One-time deployment ADMIN_BOOTSTRAP_TOKEN.
+    CsrfHeader:
+      type: apiKey
+      in: header
+      name: x-csrf-token
+      description: Must match bs_csrf cookie for WEB refresh calls.
+
+  parameters:
+    ClientTypeHeader:
+      name: x-client-type
+      in: header
+      schema:
+        type: string
+        enum: [WEB, DESKTOP, EXTENSION, MOBILE]
+        default: WEB
+      description: Declares client transport mode and refresh token affinity.
+    DeviceIdHeader:
+      name: x-device-id
+      in: header
+      schema:
+        type: string
+        maxLength: 128
+    DeviceNameHeader:
+      name: x-device-name
+      in: header
+      schema:
+        type: string
+        maxLength: 128
+
+  schemas:
+    ErrorEnvelope:
+      type: object
+      properties:
+        success:
+          type: boolean
+          example: false
+        message:
+          type: string
+        action:
+          type: string
+          enum: [STEP_UP_REQUIRED, REQUIRE_MFA, RESTRICT, LOCK]
+        error:
+          type: object
+          properties:
+            code:
+              type: integer
+            message:
+              type: string
+    SessionTokenResponse:
+      type: object
+      required: [success, status, sessionId, accessToken, expiresAt, clientType, tokenTransport, user]
+      properties:
+        success:
+          type: boolean
+          example: true
+        status:
+          type: string
+          example: ACTIVE
+        sessionId:
+          type: string
+          format: uuid
+        accessToken:
+          type: string
+        expiresAt:
+          type: string
+          format: date-time
+        clientType:
+          type: string
+          enum: [WEB, DESKTOP, EXTENSION, MOBILE]
+        tokenTransport:
+          type: string
+          enum: [COOKIE, BODY]
+        refreshToken:
+          type: string
+          description: Present when clientType is DESKTOP, EXTENSION, or MOBILE. Omitted for WEB (set via HttpOnly bs_refresh cookie).
+        csrfToken:
+          type: string
+          description: Returned for WEB cookie clients alongside bs_csrf cookie.
+        user:
+          type: object
+          properties:
+            id:
+              type: string
+            email:
+              type: string
+            role:
+              type: string
+              enum: [USER, ADMIN, PRIMARY_ADMIN]
+            fullName:
+              type: string
+              nullable: true
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          minLength: 8
+        deviceFingerprint:
+          type: string
+        behavioralMetrics:
+          type: object
+          properties:
+            typingSpeed:
+              type: number
+            mouseVariance:
+              type: number
+    LoginResponse:
+      type: object
+      properties:
+        success:
+          type: boolean
+        requiresEnrollment:
+          type: boolean
+        enrollmentToken:
+          type: string
+        requiresMfa:
+          type: boolean
+        sessionId:
+          type: string
+          format: uuid
+        userId:
+          type: string
+          format: uuid
+        message:
+          type: string
+    BiometricConsentDto:
+      type: object
+      properties:
+        faceConsent:
+          type: boolean
+        voiceConsent:
+          type: boolean
+        behavioralConsent:
+          type: boolean
+        continuousCameraConsent:
+          type: boolean
+        consentVersion:
+          type: string
+        withdrawnAt:
+          type: string
+          format: date-time
+          nullable: true
+
+paths:
+  /live:
+    get:
+      tags: [Health]
+      summary: Shallow process liveness probe
+      responses:
+        '200':
+          description: Process alive
+  /ready:
+    get:
+      tags: [Health]
+      summary: Dependency-aware readiness probe (DB, Redis, Biometric engine)
+      responses:
+        '200':
+          description: Database ready (redis may be ready or fallback_in_memory)
+        '503':
+          description: Database unavailable
+  /health:
+    get:
+      tags: [Health]
+      summary: Database connectivity health check
+      responses:
+        '200':
+          description: Database reachable
+        '503':
+          description: Database unreachable
+
+  /api/auth/bootstrap-admin:
+    post:
+      tags: [Auth & Sessions]
+      summary: One-time Primary Admin initialization
+      security:
+        - BootstrapToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email:
+                  type: string
+                  format: email
+                password:
+                  type: string
+                fullName:
+                  type: string
+                bootstrapToken:
+                  type: string
+      responses:
+        '201':
+          description: Primary Admin bootstrapped and SystemBootstrap locked
+        '403':
+          description: Invalid bootstrap token or already bootstrapped
+        '409':
+          description: SystemBootstrap already initialized
+
+  /api/auth/register:
+    post:
+      tags: [Auth & Sessions]
+      summary: Register a standard USER account
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email:
+                  type: string
+                  format: email
+                password:
+                  type: string
+                fullName:
+                  type: string
+      responses:
+        '201':
+          description: Registered with single-use enrollmentToken
+        '403':
+          description: Escalated role rejected on public registration
+        '409':
+          description: Duplicate email
+
+  /api/auth/login:
+    post:
+      tags: [Auth & Sessions]
+      summary: Authenticate password and open challenge or enrollment flow
+      parameters:
+        - $ref: '#/components/parameters/ClientTypeHeader'
+        - $ref: '#/components/parameters/DeviceIdHeader'
+        - $ref: '#/components/parameters/DeviceNameHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Password verified
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResponse'
+        '401':
+          description: Invalid credentials
+        '403':
+          description: Account locked or disabled
+        '429':
+          description: Login rate limit exceeded
+
+  /api/auth/refresh:
+    post:
+      tags: [Auth & Sessions]
+      summary: Rotate refresh token and issue a fresh access token
+      parameters:
+        - $ref: '#/components/parameters/ClientTypeHeader'
+        - $ref: '#/components/parameters/DeviceIdHeader'
+        - $ref: '#/components/parameters/DeviceNameHeader'
+      security:
+        - CsrfHeader: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                refreshToken:
+                  type: string
+                  description: Required for DESKTOP, EXTENSION, MOBILE clients.
+      responses:
+        '200':
+          description: Rotated token pair issued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionTokenResponse'
+        '401':
+          description: Missing, expired, or replayed refresh token (family revoked on reuse)
+        '403':
+          description: Missing/invalid CSRF token or clientType mismatch
+
+  /api/auth/logout:
+    post:
+      tags: [Auth & Sessions]
+      summary: Revoke current session and refresh tokens
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Session terminated
+        '401':
+          description: Unauthorized
+
+  /api/auth/logout-all:
+    post:
+      tags: [Auth & Sessions]
+      summary: Revoke all sessions and refresh families for authenticated user
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: All user sessions terminated
+
+  /api/auth/session-status:
+    get:
+      tags: [Auth & Sessions]
+      summary: Check intermediate challenge or active session state
+      parameters:
+        - name: x-session-id
+          in: header
+          schema:
+            type: string
+      security:
+        - ChallengeSessionId: []
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Session state metadata
+
+  /api/auth/enrollment-status:
+    get:
+      tags: [Auth & Sessions]
+      summary: Check enrollment completion booleans
+      security:
+        - EnrollmentToken: []
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Enrollment state flags
+
+  /api/auth/generate-challenge:
+    post:
+      tags: [Auth & Sessions]
+      summary: Generate single-use cryptographic face sequence or voice phrase challenge
+      parameters:
+        - name: type
+          in: query
+          schema:
+            type: string
+            enum: [FACE, VOICE]
+            default: FACE
+      security:
+        - ChallengeSessionId: []
+        - EnrollmentToken: []
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Challenge generated with challengeId, nonce, sequence/phrase, expiresAt
+
+  /api/auth/sessions:
+    get:
+      tags: [Auth & Sessions]
+      summary: List current user's sessions
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: User session list with isCurrent marker
+
+  /api/auth/sessions/revoke-others:
+    post:
+      tags: [Auth & Sessions]
+      summary: Revoke all user sessions except current session
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Other sessions revoked
+
+  /api/auth/sessions/{sessionId}:
+    delete:
+      tags: [Auth & Sessions]
+      summary: Revoke a specific session owned by authenticated user
+      parameters:
+        - name: sessionId
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Session revoked
+        '404':
+          description: Session not found or not owned by user
+
+  /api/auth/devices:
+    get:
+      tags: [Auth & Sessions]
+      summary: List user's trusted devices and passkeys
+      parameters:
+        - name: includeRevoked
+          in: query
+          schema:
+            type: boolean
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Devices and passkeys list
+
+  /api/auth/devices/{deviceId}:
+    delete:
+      tags: [Auth & Sessions]
+      summary: Revoke a trusted device and terminate associated sessions (requires auth <= 15m)
+      parameters:
+        - name: deviceId
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Device and sessions revoked
+        '403':
+          description: STEP_UP_REQUIRED if authentication older than 900s
+        '404':
+          description: Device not found
+
+  /api/auth/continuous-verify:
+    post:
+      tags: [Auth & Sessions]
+      summary: Continuous session heartbeat with optional consented face frame & behavioral metrics
+      security:
+        - BearerAuth: []
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                face:
+                  type: string
+                  format: binary
+                presence:
+                  type: string
+                  description: JSON string e.g. {"faceDetected":true}
+                behavioral:
+                  type: string
+                  description: JSON string of real typing/mouse/interaction metrics
+      responses:
+        '200':
+          description: Adaptive trust/policy decision (sessionStatus, continuousState, action)
+
+  /api/auth/me:
+    get:
+      tags: [Auth & Sessions]
+      summary: Return current user profile and session claims
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Current user DTO
+
+  /api/auth/audit:
+    get:
+      tags: [Auth & Sessions]
+      summary: Return current user's recent security timeline
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Redacted timeline events
+
+  /api/auth/ai-telemetry:
+    get:
+      tags: [Auth & Sessions]
+      summary: Return current user's AI security assessments
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: User AI telemetry list
+
+  /api/mfa/totp/setup:
+    post:
+      tags: [MFA & Recovery]
+      summary: Generate AES-256-GCM encrypted TOTP secret & QR URI
+      security:
+        - EnrollmentToken: []
+        - BearerAuth: []
+      responses:
+        '200':
+          description: QR code data URL generated
+        '409':
+          description: Already enabled (use /totp/rotate/options)
+
+  /api/mfa/totp/verify:
+    post:
+      tags: [MFA & Recovery]
+      summary: Verify first TOTP code and activate MFA
+      security:
+        - EnrollmentToken: []
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token:
+                  type: string
+      responses:
+        '200':
+          description: TOTP enabled
+
+  /api/mfa/totp/verify-login:
+    post:
+      tags: [MFA & Recovery]
+      summary: Complete biometric+TOTP login challenge and issue ACTIVE session tokens
+      parameters:
+        - $ref: '#/components/parameters/ClientTypeHeader'
+      security:
+        - ChallengeSessionId: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token:
+                  type: string
+      responses:
+        '200':
+          description: Login completed with ACTIVE tokens
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionTokenResponse'
+        '401':
+          description: Invalid or replayed TOTP step
+        '403':
+          description: Session has not completed VOICE_VERIFIED stage
+
+  /api/mfa/totp/rotate/options:
+    post:
+      tags: [MFA & Recovery]
+      summary: Issue new encrypted rotationToken after verifying current TOTP (<=15m auth)
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [currentToken]
+              properties:
+                currentToken:
+                  type: string
+      responses:
+        '200':
+          description: QR and sealed rotationToken returned
+
+  /api/mfa/totp/rotate/verify:
+    post:
+      tags: [MFA & Recovery]
+      summary: Confirm new TOTP authenticator and bump key version
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [rotationToken, newToken]
+              properties:
+                rotationToken:
+                  type: string
+                newToken:
+                  type: string
+      responses:
+        '200':
+          description: TOTP secret rotated
+
+  /api/mfa/totp/revoke:
+    post:
+      tags: [MFA & Recovery]
+      summary: Revoke TOTP after password + current TOTP confirmation (<=15m auth)
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password, token]
+              properties:
+                password:
+                  type: string
+                token:
+                  type: string
+      responses:
+        '200':
+          description: TOTP revoked (triggers re-enrollment if no active passkey exists)
+
+  /api/mfa/recovery/generate:
+    post:
+      tags: [MFA & Recovery]
+      summary: Generate 10 single-use recovery codes (display once)
+      security:
+        - EnrollmentToken: []
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Plaintext recovery codes returned once
+
+  /api/mfa/recovery/status:
+    get:
+      tags: [MFA & Recovery]
+      summary: Check remaining unused recovery code count
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Remaining recovery code count
+
+  /api/mfa/recovery/verify:
+    post:
+      tags: [MFA & Recovery]
+      summary: Consume single-use recovery code, revoke all sessions, issue re-enrollment token
+      security:
+        - ChallengeSessionId: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                code:
+                  type: string
+                recoveryCode:
+                  type: string
+      responses:
+        '200':
+          description: Recovery accepted; enrollmentToken issued for MFA re-enrollment
+
+  /api/webauthn/register/options:
+    post:
+      tags: [WebAuthn Passkeys]
+      summary: Generate WebAuthn attestation options
+      security:
+        - EnrollmentToken: []
+        - BearerAuth: []
+      responses:
+        '200':
+          description: PublicKeyCredentialCreationOptions JSON
+
+  /api/webauthn/register/verify:
+    post:
+      tags: [WebAuthn Passkeys]
+      summary: Verify passkey registration attestation
+      security:
+        - EnrollmentToken: []
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                deviceName:
+                  type: string
+                response:
+                  type: object
+      responses:
+        '200':
+          description: Passkey stored cleanly
+
+  /api/webauthn/authenticate/options:
+    post:
+      tags: [WebAuthn Passkeys]
+      summary: Generate WebAuthn assertion options for challenge session
+      security:
+        - ChallengeSessionId: []
+      responses:
+        '200':
+          description: PublicKeyCredentialRequestOptions JSON
+
+  /api/webauthn/authenticate/verify:
+    post:
+      tags: [WebAuthn Passkeys]
+      summary: Verify WebAuthn assertion and issue ACTIVE session tokens
+      parameters:
+        - $ref: '#/components/parameters/ClientTypeHeader'
+      security:
+        - ChallengeSessionId: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [response]
+              properties:
+                response:
+                  type: object
+      responses:
+        '200':
+          description: Assertion verified; tokens issued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionTokenResponse'
+
+  /api/webauthn/credentials:
+    get:
+      tags: [WebAuthn Passkeys]
+      summary: List user's active passkeys
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Registered passkeys list
+
+  /api/webauthn/credentials/{credentialId}:
+    delete:
+      tags: [WebAuthn Passkeys]
+      summary: Soft-revoke a passkey (requires auth <= 15m)
+      parameters:
+        - name: credentialId
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Passkey revoked
+
+  /api/biometric/health:
+    get:
+      tags: [Biometrics & Consent]
+      summary: Biometric engine readiness capabilities
+      responses:
+        '200':
+          description: Models ready
+        '503':
+          description: Biometric service unreachable or warming up
+
+  /api/biometric/consent:
+    get:
+      tags: [Biometrics & Consent]
+      summary: Fetch granular biometric consent settings
+      security:
+        - EnrollmentToken: []
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Consent flags
+    put:
+      tags: [Biometrics & Consent]
+      summary: Update or withdraw biometric consents
+      security:
+        - EnrollmentToken: []
+        - BearerAuth: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                faceConsent:
+                  type: boolean
+                voiceConsent:
+                  type: boolean
+                behavioralConsent:
+                  type: boolean
+                continuousCameraConsent:
+                  type: boolean
+                withdrawAll:
+                  type: boolean
+      responses:
+        '200':
+          description: Updated consent settings
+
+  /api/biometric/analyze-frame:
+    post:
+      tags: [Biometrics & Consent]
+      summary: Analyze single preview frame quality and head pose (heuristics)
+      security:
+        - ChallengeSessionId: []
+        - EnrollmentToken: []
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+      responses:
+        '200':
+          description: Frame quality and pose metrics
+
+  /api/biometric/register:
+    post:
+      tags: [Biometrics & Consent]
+      summary: Enroll face or voice biometric templates with explicit consent
+      security:
+        - EnrollmentToken: []
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                consentAccepted:
+                  type: boolean
+                face:
+                  type: array
+                  items:
+                    type: string
+                    format: binary
+                voice:
+                  type: string
+                  format: binary
+      responses:
+        '200':
+          description: Biometric template encrypted and stored
+        '409':
+          description: Duplicate biometric template across accounts
+
+  /api/biometric/validate-voice-sample:
+    post:
+      tags: [Biometrics & Consent]
+      summary: Validate one phrase-bound voice sample and return sealed token
+      security:
+        - EnrollmentToken: []
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [challengeId, nonce, voice]
+              properties:
+                consentAccepted:
+                  type: boolean
+                challengeId:
+                  type: string
+                nonce:
+                  type: string
+                voice:
+                  type: string
+                  format: binary
+      responses:
+        '200':
+          description: Validated voice sample token returned
+
+  /api/biometric/finalize-voice-enrollment:
+    post:
+      tags: [Biometrics & Consent]
+      summary: Finalize 5-sample voice template from sealed sample tokens
+      security:
+        - EnrollmentToken: []
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [samples]
+              properties:
+                consentAccepted:
+                  type: boolean
+                samples:
+                  type: array
+                  minItems: 5
+                  items:
+                    type: string
+      responses:
+        '200':
+          description: Centroid voice template stored
+        '409':
+          description: Duplicate voice template across accounts
+
+  /api/biometric/verify:
+    post:
+      tags: [Biometrics & Consent]
+      summary: Verify face liveness sequence or spoken voice challenge
+      security:
+        - ChallengeSessionId: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [challengeId, nonce]
+              properties:
+                challengeId:
+                  type: string
+                nonce:
+                  type: string
+                face:
+                  type: array
+                  items:
+                    type: string
+                    format: binary
+                voice:
+                  type: string
+                  format: binary
+      responses:
+        '200':
+          description: Biometric verification outcome (advances session state on pass)
+        '403':
+          description: Account locked out after 5 consecutive failures
+
+  /api/biometric/profile:
+    delete:
+      tags: [Biometrics & Consent]
+      summary: Permanently erase biometric templates, challenges, consents, and revoke sessions
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: All biometric data deleted
+
+  /api/ai/health:
+    get:
+      tags: [AI, Forensics & Vault]
+      summary: Ollama local LLM readiness probe
+      responses:
+        '200':
+          description: Model available
+        '503':
+          description: Offline
+
+  /api/ai/chat:
+    post:
+      tags: [AI, Forensics & Vault]
+      summary: Context-isolated local AI assistant chat
+      security:
+        - ChallengeSessionId: []
+        - EnrollmentToken: []
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [message]
+              properties:
+                message:
+                  type: string
+                history:
+                  type: array
+                  items:
+                    type: object
+                pageContext:
+                  type: object
+      responses:
+        '200':
+          description: AI response
+
+  /api/forensics/analyze-alert:
+    post:
+      tags: [AI, Forensics & Vault]
+      summary: Ingest validated image/audio forensic artifact and compute SHA-256 chain of custody
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Forensic chain-of-custody analysis (requires privileged session)
+
+  /api/vault/decrypt:
+    post:
+      tags: [AI, Forensics & Vault]
+      summary: Policy-gated vault document stub (desktop TPM integration pending Phase 7)
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [documentId]
+              properties:
+                documentId:
+                  type: string
+                  pattern: '^[a-zA-Z0-9_-]{1,64}$'
+      responses:
+        '200':
+          description: Simulated vault payload (isSimulated=true)
+
+  /api/admin/system-health:
+    get:
+      tags: [Admin & Telemetry]
+      summary: Authenticated admin system health summary
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: DB, Redis, and Biometric status
+  /api/admin/metrics:
+    get:
+      tags: [Admin & Telemetry]
+      summary: Authenticated operational telemetry metrics (JSON or Prometheus)
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Operational counters
+  /api/admin/users:
+    get:
+      tags: [Admin & Telemetry]
+      summary: List users (ADMIN / PRIMARY_ADMIN)
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Sanitized user list
+    post:
+      tags: [Admin & Telemetry]
+      summary: Provision a user and issue enrollmentToken (PRIMARY_ADMIN required to create ADMIN)
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: User provisioned
+  /api/admin/sessions:
+    get:
+      tags: [Admin & Telemetry]
+      summary: List active sessions (strips refreshTokenHash)
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Active sessions list
+  /api/admin/user/{id}/force-logout:
+    post:
+      tags: [Admin & Telemetry]
+      summary: Force-logout user sessions (hierarchy-protected)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: User sessions terminated
+        '403':
+          description: Insufficient privilege hierarchy
+        '404':
+          description: User not found

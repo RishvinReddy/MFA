@@ -20,15 +20,20 @@ class CacheService {
     }
 
     constructor() {
-        const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
-        
-        if (process.env.NODE_ENV === 'test') {
+        if (process.env.NODE_ENV === 'test' && process.env.REDIS_AVAILABLE !== 'true') {
             // In unit tests without REDIS_AVAILABLE=true, keep client offline safely
             this.client = null;
             this.isConnected = false;
             return;
         }
-        
+        this.initClient(process.env.REDIS_URL || 'redis://localhost:6379');
+    }
+
+    initClient(redisUrl: string = process.env.REDIS_URL || 'redis://localhost:6379'): void {
+        if (this.client) {
+            return;
+        }
+        this.isClosed = false;
         try {
             this.client = new Redis(redisUrl, {
                 maxRetriesPerRequest: 1,
@@ -36,15 +41,15 @@ class CacheService {
                 commandTimeout: 2500,
                 enableOfflineQueue: false,
                 retryStrategy: (times) => {
-                    const delay = Math.min(times * 1000, 30_000);
+                    const delay = Math.min(times * 250, 5_000);
                     return delay;
                 }
             });
 
-            this.client.on('connect', () => {
+            this.client.on('ready', () => {
                 this.isConnected = true;
                 this.lastLogTime = 0;
-                logger.info('[CacheService] Connected to Redis successfully');
+                logger.info('[CacheService] Connected and ready on Redis');
             });
 
             this.client.on('error', (err) => {
