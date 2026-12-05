@@ -47,7 +47,7 @@ app.use(helmet({
     referrerPolicy: { policy: 'no-referrer' },
     crossOriginResourcePolicy: { policy: 'same-origin' },
 }));
-const allowedOrigins = (process.env.CORS_ORIGINS || 'http://localhost:3000,http://localhost:5173,http://localhost:8080')
+const allowedOrigins = (process.env.CORS_ORIGINS || 'http://localhost:3000,http://localhost:5173,http://localhost:8080,http://localhost:1420,http://tauri.localhost,https://tauri.localhost')
     .split(',')
     .map(o => o.trim())
     .filter(Boolean);
