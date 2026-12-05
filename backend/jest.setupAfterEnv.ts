@@ -1,6 +1,7 @@
 import { aiEventCoordinator } from './src/services/ai/aiEventCoordinator.service';
 import prisma from './src/prisma';
 import { cacheService } from './src/services/cache.service';
+import { loginLimiterStore, apiLimiterStore } from './src/middleware';
 
 // Globally mock the AI Provider to prevent unrelated tests from triggering 15-second real LLM inferences
 (aiEventCoordinator as any).provider = {
@@ -46,6 +47,13 @@ afterAll(async () => {
         } catch (e) {
             console.error('Cache close failed:', e);
         }
+    }
+
+    try {
+        loginLimiterStore.shutdown();
+        apiLimiterStore.shutdown();
+    } catch {
+        // ignore limiter shutdown errors
     }
     
     try {

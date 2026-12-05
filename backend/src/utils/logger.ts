@@ -2,16 +2,29 @@ import { randomUUID } from 'crypto';
 
 export const SENSITIVE_KEYS = [
     'password',
+    'passwordhash',
     'secret',
     'token',
     'refreshtoken',
+    'accesstoken',
     'authorization',
     'x-enrollment-token',
+    'x-biometric-api-key',
+    'apikey',
     'mfasecret',
+    'otp',
+    'otpcode',
+    'recoverycode',
+    'recoverycodes',
     'embedding',
     'rawembedding',
     'biometric',
-    'masterkey'
+    'facetemplate',
+    'voicetemplate',
+    'ciphertext',
+    'masterkey',
+    'encryptionkey',
+    'privatekey'
 ];
 
 function isPlainObject(val: any): boolean {

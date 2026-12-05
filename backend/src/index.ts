@@ -3,16 +3,13 @@ import dotenv from 'dotenv';
 import helmet from 'helmet';
 import cors from 'cors';
 import routes from './routes';
-import authRoutes from './routes/auth.routes';
-import biometricRoutes from './routes/biometric.routes';
-import forensicRoutes from './routes/forensic.routes';
-import webauthnRoutes from './routes/webauthn.routes';
-import mfaRoutes from './routes/mfa.routes';
-import adminRoutes from './routes/admin.routes';
-import { errorHandler, apiLimiter } from './middleware';
+import { errorHandler, apiLimiter, loginLimiterStore, apiLimiterStore } from './middleware';
 import { CryptoService } from './services/crypto.service';
 import { requestLogger } from './middlewares/requestLogger';
 import { logger } from './utils/logger';
+import prisma from './prisma';
+import { cacheService } from './services/cache.service';
+import { BiometricService } from './services/biometric.service';
 
 dotenv.config();
 
@@ -45,9 +42,15 @@ try {
 const app = express();
 const port = process.env.PORT || 8080;
 
-// 1. Security Headers (Helmet) & CORS
-app.use(helmet());
-const allowedOrigins = (process.env.CORS_ORIGINS || 'http://localhost:3000,http://localhost:5173,http://localhost:8080').split(',');
+// 1. Security Headers (Helmet) & Strict CORS
+app.use(helmet({
+    referrerPolicy: { policy: 'no-referrer' },
+    crossOriginResourcePolicy: { policy: 'same-origin' },
+}));
+const allowedOrigins = (process.env.CORS_ORIGINS || 'http://localhost:3000,http://localhost:5173,http://localhost:8080')
+    .split(',')
+    .map(o => o.trim())
+    .filter(Boolean);
 app.use(cors({
     origin: (origin, callback) => {
         if (!origin || allowedOrigins.includes(origin)) {
@@ -57,11 +60,23 @@ app.use(cors({
         }
     },
     credentials: true,
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: [
+        'Content-Type',
+        'Authorization',
+        'x-session-id',
+        'x-enrollment-token',
+        'x-csrf-token',
+        'x-request-id',
+        'x-client-type',
+        'x-device-id',
+        'x-device-name'
+    ],
 }));
 
 // 2. Body Parsing
-app.use(express.json({ limit: '10mb' }) as any); // Limit payload size
-app.use(express.urlencoded({ extended: true }) as any);
+app.use(express.json({ limit: '10mb' }) as any);
+app.use(express.urlencoded({ extended: true, limit: '1mb' }) as any);
 
 // 3. Request Logging (Audit prep)
 app.use(requestLogger);
@@ -69,26 +84,93 @@ app.use(requestLogger);
 // 4. API Routes
 app.use('/api', apiLimiter, routes);
 
-// 5. Health Check
-app.get('/health', (req, res) => {
-  res.status(200).json({ status: 'OK', version: '1.2.0', env: process.env.NODE_ENV });
+// 5. Liveness & Dependency-Aware Readiness Probes
+app.get('/live', (req, res) => {
+    res.status(200).json({ status: 'alive', version: '1.2.0', env: process.env.NODE_ENV || 'development' });
+});
+
+app.get('/ready', async (req, res) => {
+    let dbReady = false;
+    try {
+        await prisma.$queryRaw`SELECT 1`;
+        dbReady = true;
+    } catch {
+        dbReady = false;
+    }
+
+    const redisHealth = await cacheService.getHealth();
+    let biometricReady = false;
+    try {
+        const bio = await BiometricService.getHealth();
+        biometricReady = bio?.status === 'ready';
+    } catch {
+        biometricReady = false;
+    }
+
+    const statusCode = dbReady ? 200 : 503;
+    res.status(statusCode).json({
+        status: dbReady ? (biometricReady && redisHealth.status === 'CONNECTED' ? 'ready' : 'degraded') : 'unavailable',
+        database: dbReady ? 'ready' : 'unavailable',
+        redis: redisHealth.status === 'CONNECTED' ? 'ready' : 'fallback_in_memory',
+        biometricEngine: biometricReady ? 'ready' : 'unavailable',
+    });
+});
+
+app.get('/health', async (req, res) => {
+    let dbReady = false;
+    try {
+        await prisma.$queryRaw`SELECT 1`;
+        dbReady = true;
+    } catch {
+        dbReady = false;
+    }
+    res.status(dbReady ? 200 : 503).json({
+        status: dbReady ? 'OK' : 'UNHEALTHY',
+        database: dbReady ? 'CONNECTED' : 'UNAVAILABLE',
+        version: '1.2.0',
+        env: process.env.NODE_ENV || 'development'
+    });
 });
 
 // 6. Global Error Handler
 app.use(errorHandler);
 
 let server: any;
+let cleanupTimer: NodeJS.Timeout | null = null;
+
+async function shutdownGracefully(signal: string) {
+    logger.info(`${signal} received. Shutting down gracefully...`);
+    if (cleanupTimer) {
+        clearInterval(cleanupTimer);
+        cleanupTimer = null;
+    }
+    try {
+        loginLimiterStore.shutdown();
+        apiLimiterStore.shutdown();
+        await cacheService.close();
+        await prisma.$disconnect();
+    } catch (err) {
+        logger.error('[Shutdown] Error closing dependencies:', err);
+    }
+    if (server) {
+        server.close(() => {
+            logger.info('HTTP server closed');
+            (process as any).exit(0);
+        });
+    } else {
+        (process as any).exit(0);
+    }
+}
+
 if (require.main === module) {
     server = app.listen(port, () => {
         logger.info(`🛡️ BioShield Enterprise Backend listening on port ${port}`);
     });
 
-    // 7. Background Workers
+    // 7. Background Workers (using shared Prisma singleton)
     const startSessionCleanupWorker = () => {
-        setInterval(async () => {
+        cleanupTimer = setInterval(async () => {
             try {
-                const { PrismaClient } = require('@prisma/client');
-                const prisma = new PrismaClient();
                 const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
                 const result = await prisma.authSession.deleteMany({
                     where: {
@@ -102,26 +184,12 @@ if (require.main === module) {
             } catch (err) {
                 logger.error('[Worker] Error during session cleanup:', err);
             }
-        }, 60 * 60 * 1000); // Run every hour
+        }, 60 * 60 * 1000);
     };
     startSessionCleanupWorker();
 
-    // Graceful Shutdown
-    (process as any).on('SIGTERM', async () => {
-        logger.info('SIGTERM received. Shutting down gracefully...');
-        server.close(() => {
-            logger.info('HTTP server closed');
-            (process as any).exit(0);
-        });
-    });
-
-    (process as any).on('SIGINT', async () => {
-        logger.info('SIGINT received. Shutting down gracefully...');
-        server.close(() => {
-            logger.info('HTTP server closed');
-            (process as any).exit(0);
-        });
-    });
+    (process as any).on('SIGTERM', () => void shutdownGracefully('SIGTERM'));
+    (process as any).on('SIGINT', () => void shutdownGracefully('SIGINT'));
 }
 
 export default app;

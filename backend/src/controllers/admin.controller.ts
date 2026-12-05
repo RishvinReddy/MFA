@@ -1,11 +1,11 @@
 import { Request, Response, NextFunction } from 'express';
 import { logger } from '../utils/logger';
-import { PrismaClient } from '@prisma/client';
+import prisma from '../prisma';
 import { logEvent } from '../services/audit.service';
 import { CryptoService } from '../services/crypto.service';
-import crypto from 'crypto';
-
-const prisma = new PrismaClient();
+import { cacheService } from '../services/cache.service';
+import { BiometricService } from '../services/biometric.service';
+import { metricsService } from '../services/metrics.service';
 
 export const getOverview = async (req: Request, res: Response, next: NextFunction) => {
     try {
@@ -290,30 +290,87 @@ export const forceLogout = async (req: Request, res: Response, next: NextFunctio
 export const resetMfa = async (req: Request, res: Response, next: NextFunction) => {
     try {
         const { id } = req.params;
-
-        try {
-            if ((prisma as any).totpSecret) {
-                await (prisma as any).totpSecret.deleteMany({
-                    where: { userId: id }
-                });
-            }
-        } catch (e) {
-            logger.warn("TotpSecret model failed to delete", e);
+        if (!id || typeof id !== 'string') {
+            return res.status(400).json({ success: false, message: 'Valid target user ID required' });
         }
 
-        await prisma.user.update({
-            where: { id },
-            data: { mfaEnabled: false }
+        await prisma.$transaction(async (tx) => {
+            if ((tx as any).totpSecret) {
+                await (tx as any).totpSecret.deleteMany({ where: { userId: id } });
+            }
+            if ((tx as any).recoveryCode) {
+                await (tx as any).recoveryCode.deleteMany({ where: { userId: id } });
+            }
+            await tx.user.update({
+                where: { id },
+                data: { mfaEnabled: false }
+            });
+            await tx.authSession.updateMany({
+                where: { userId: id, status: { in: ['ACTIVE', 'CHALLENGE_REQUIRED', 'FACE_VERIFIED', 'VOICE_VERIFIED', 'STEP_UP_REQUIRED', 'RESTRICTED'] } },
+                data: { status: 'TERMINATED', isActive: false, revokedAt: new Date(), revokedReason: 'ADMIN_RESET_MFA', refreshTokenHash: null }
+            });
+            await tx.refreshToken.deleteMany({ where: { userId: id } });
         });
 
-        res.json({ success: true });
+        await logEvent({
+            action: 'ADMIN_RESET_MFA',
+            userId: req.user?.id,
+            metadata: { targetUser: id },
+            ipAddress: req.ip
+        });
+
+        res.json({ success: true, message: 'MFA credentials reset and active sessions revoked.' });
     } catch (err) {
         next(err);
     }
 };
 
 export const getSystemHealth = async (req: Request, res: Response, next: NextFunction) => {
-    res.json({ success: true, data: { status: 'OPTIMAL', database: 'CONNECTED' } });
+    try {
+        let dbStatus = 'DISCONNECTED';
+        try {
+            await prisma.$queryRaw`SELECT 1`;
+            dbStatus = 'CONNECTED';
+        } catch {
+            dbStatus = 'ERROR';
+        }
+
+        const redisHealth = await cacheService.getHealth();
+
+        let biometricStatus = 'UNAVAILABLE';
+        try {
+            const bio = await BiometricService.getHealth();
+            biometricStatus = bio?.status === 'ready' ? 'READY' : (bio?.status?.toUpperCase() || 'DEGRADED');
+        } catch {
+            biometricStatus = 'UNAVAILABLE';
+        }
+
+        const overall = dbStatus === 'CONNECTED' && biometricStatus === 'READY'
+            ? (redisHealth.status === 'CONNECTED' ? 'OPTIMAL' : 'DEGRADED_REDIS_FALLBACK')
+            : (dbStatus === 'CONNECTED' ? 'DEGRADED' : 'UNHEALTHY');
+
+        res.status(dbStatus === 'CONNECTED' ? 200 : 503).json({
+            success: dbStatus === 'CONNECTED',
+            data: {
+                status: overall,
+                database: dbStatus,
+                redis: redisHealth.status,
+                redisLatencyMs: redisHealth.latencyMs,
+                biometricEngine: biometricStatus,
+                metrics: metricsService.getSnapshot(),
+            }
+        });
+    } catch (err) {
+        next(err);
+    }
+};
+
+export const getMetrics = async (req: Request, res: Response) => {
+    res.json({
+        success: true,
+        timestamp: new Date().toISOString(),
+        metrics: metricsService.getSnapshot(),
+    });
 };
 
 export const getAiTelemetry = async (req: Request, res: Response, next: NextFunction) => {

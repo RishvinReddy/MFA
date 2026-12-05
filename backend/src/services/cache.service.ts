@@ -5,12 +5,25 @@ class CacheService {
     private client: Redis | null = null;
     public isConnected: boolean = false;
     private isClosed: boolean = false;
+    private lastLogTime: number = 0;
+
+    private logThrottled(level: 'warn' | 'error', msg: string, detail?: string) {
+        const now = Date.now();
+        if (now - this.lastLogTime >= 60_000) {
+            this.lastLogTime = now;
+            if (level === 'error') {
+                logger.error(msg, detail ? { detail } : undefined);
+            } else {
+                logger.warn(msg, detail ? { detail } : undefined);
+            }
+        }
+    }
 
     constructor() {
         const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
         
         if (process.env.NODE_ENV === 'test') {
-            // In tests, we mock Redis or don't need real connections
+            // In unit tests without REDIS_AVAILABLE=true, keep client offline safely
             this.client = null;
             this.isConnected = false;
             return;
@@ -18,32 +31,33 @@ class CacheService {
         
         try {
             this.client = new Redis(redisUrl, {
-                // Ensure it doesn't indefinitely block the application if Redis is down
-                maxRetriesPerRequest: 3,
-                connectTimeout: 5000,
+                maxRetriesPerRequest: 1,
+                connectTimeout: 3000,
+                commandTimeout: 2500,
+                enableOfflineQueue: false,
                 retryStrategy: (times) => {
-                    // Reconnect after
-                    const delay = Math.min(times * 50, 2000);
+                    const delay = Math.min(times * 1000, 30_000);
                     return delay;
                 }
             });
 
             this.client.on('connect', () => {
                 this.isConnected = true;
+                this.lastLogTime = 0;
                 logger.info('[CacheService] Connected to Redis successfully');
             });
 
             this.client.on('error', (err) => {
                 this.isConnected = false;
                 if (!this.isClosed) {
-                    logger.error('[CacheService] Redis connection error:', err.message);
+                    this.logThrottled('error', '[CacheService] Redis connection error (using authoritative DB + in-memory fallback):', err.message);
                 }
             });
 
             this.client.on('close', () => {
                 this.isConnected = false;
                 if (!this.isClosed) {
-                    logger.warn('[CacheService] Redis connection closed');
+                    this.logThrottled('warn', '[CacheService] Redis connection closed (degraded fallback mode active)');
                 }
             });
 
@@ -51,6 +65,42 @@ class CacheService {
             logger.error('[CacheService] Failed to initialize Redis:', error.message);
             this.client = null;
             this.isConnected = false;
+        }
+    }
+
+    async getHealth(): Promise<{ status: 'CONNECTED' | 'DISCONNECTED'; latencyMs: number | null }> {
+        if (!this.client || !this.isConnected) {
+            return { status: 'DISCONNECTED', latencyMs: null };
+        }
+        const t0 = Date.now();
+        try {
+            const pong = await this.client.ping();
+            return {
+                status: pong === 'PONG' ? 'CONNECTED' : 'DISCONNECTED',
+                latencyMs: Date.now() - t0,
+            };
+        } catch {
+            this.isConnected = false;
+            return { status: 'DISCONNECTED', latencyMs: null };
+        }
+    }
+
+    async invalidatePrefix(prefix: string): Promise<number> {
+        if (!this.client || !this.isConnected) return 0;
+        let deleted = 0;
+        let cursor = '0';
+        try {
+            do {
+                const [nextCursor, keys] = await this.client.scan(cursor, 'MATCH', `${prefix}*`, 'COUNT', 100);
+                cursor = nextCursor;
+                if (keys.length > 0) {
+                    deleted += await this.client.del(...keys);
+                }
+            } while (cursor !== '0');
+            return deleted;
+        } catch (error: any) {
+            this.logThrottled('error', `[CacheService] Error invalidating prefix ${prefix}:`, error.message);
+            return deleted;
         }
     }
 

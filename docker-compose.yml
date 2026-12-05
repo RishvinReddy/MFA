@@ -1,6 +1,15 @@
-version: "3"
-
 services:
+  frontend:
+    build: ./frontend
+    ports:
+      - "3000:8081"
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - bioshield_edge
+      - bioshield_internal
+
   backend:
     build: ./backend
     ports:
@@ -9,14 +18,52 @@ services:
       - ./backend/.env
     environment:
       - REDIS_URL=redis://redis:6379
+      - BIOMETRIC_SERVICE_URL=http://biometric-service:5000
     depends_on:
-      - biometric-service
-      - redis
+      biometric-service:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:8080/live', r => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    networks:
+      - bioshield_edge
+      - bioshield_internal
 
   biometric-service:
     build: ./biometric-service
-    ports:
-      - "5000:5000"
+    expose:
+      - "5000"
+    environment:
+      - BIOMETRIC_API_KEY=${BIOMETRIC_API_KEY}
+      - NO_ALBUMENTATIONS_UPDATE=1
+      - HF_HUB_DISABLE_TELEMETRY=1
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/live')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    networks:
+      - bioshield_internal
 
   redis:
     image: redis:7-alpine
+    expose:
+      - "6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+    networks:
+      - bioshield_internal
+
+networks:
+  bioshield_edge:
+    driver: bridge
+  bioshield_internal:
+    driver: bridge
+    internal: true

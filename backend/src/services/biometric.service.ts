@@ -36,19 +36,42 @@ export class BiometricService {
         return normSq > 1e-8;
     }
 
+    static validateBufferSignature(header: Buffer, byteLength: number, kind: 'IMAGE' | 'AUDIO'): { valid: boolean; reason?: string } {
+        const minBytes = kind === 'IMAGE' ? 64 : 44;
+        const maxBytes = kind === 'IMAGE' ? MAX_IMAGE_UPLOAD_BYTES : MAX_AUDIO_UPLOAD_BYTES;
+        if (byteLength < minBytes) {
+            return { valid: false, reason: `${kind} upload too small or empty` };
+        }
+        if (byteLength > maxBytes) {
+            return { valid: false, reason: `${kind} upload exceeds maximum allowed size` };
+        }
+
+        if (kind === 'IMAGE') {
+            const isJpeg = header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff;
+            const isPng = header.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+            const isWebp = header.subarray(0, 4).toString('ascii') === 'RIFF' && header.subarray(8, 12).toString('ascii') === 'WEBP';
+            const isBmp = header[0] === 0x42 && header[1] === 0x4d;
+            if (!isJpeg && !isPng && !isWebp && !isBmp) {
+                return { valid: false, reason: 'Invalid image file signature (expected JPEG, PNG, WEBP, or BMP)' };
+            }
+        } else {
+            const isWav = header.subarray(0, 4).toString('ascii') === 'RIFF' && header.subarray(8, 12).toString('ascii') === 'WAVE';
+            const isOgg = header.subarray(0, 4).toString('ascii') === 'OggS';
+            const isFlac = header.subarray(0, 4).toString('ascii') === 'fLaC';
+            const isId3 = header.subarray(0, 3).toString('ascii') === 'ID3';
+            const isWebm = header[0] === 0x1a && header[1] === 0x45 && header[2] === 0xdf && header[3] === 0xa3;
+            const isMp3Sync = header[0] === 0xff && (header[1] & 0xe0) === 0xe0;
+            if (!isWav && !isOgg && !isFlac && !isId3 && !isWebm && !isMp3Sync) {
+                return { valid: false, reason: 'Invalid audio file signature (expected WAV, WebM, OGG, FLAC, or MP3)' };
+            }
+        }
+        return { valid: true };
+    }
+
     static validateUploadedFile(filePath: string, kind: 'IMAGE' | 'AUDIO'): { valid: boolean; reason?: string } {
         try {
             const stat = fs.statSync(filePath);
             if (!stat.isFile()) return { valid: false, reason: 'Invalid upload file reference' };
-
-            const minBytes = kind === 'IMAGE' ? 64 : 44;
-            const maxBytes = kind === 'IMAGE' ? MAX_IMAGE_UPLOAD_BYTES : MAX_AUDIO_UPLOAD_BYTES;
-            if (stat.size < minBytes) {
-                return { valid: false, reason: `${kind} upload too small or empty` };
-            }
-            if (stat.size > maxBytes) {
-                return { valid: false, reason: `${kind} upload exceeds maximum allowed size` };
-            }
 
             const fd = fs.openSync(filePath, 'r');
             const header = Buffer.alloc(16);
@@ -58,26 +81,7 @@ export class BiometricService {
                 fs.closeSync(fd);
             }
 
-            if (kind === 'IMAGE') {
-                const isJpeg = header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff;
-                const isPng = header.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
-                const isWebp = header.subarray(0, 4).toString('ascii') === 'RIFF' && header.subarray(8, 12).toString('ascii') === 'WEBP';
-                const isBmp = header[0] === 0x42 && header[1] === 0x4d;
-                if (!isJpeg && !isPng && !isWebp && !isBmp) {
-                    return { valid: false, reason: 'Invalid image file signature (expected JPEG, PNG, WEBP, or BMP)' };
-                }
-            } else {
-                const isWav = header.subarray(0, 4).toString('ascii') === 'RIFF' && header.subarray(8, 12).toString('ascii') === 'WAVE';
-                const isOgg = header.subarray(0, 4).toString('ascii') === 'OggS';
-                const isFlac = header.subarray(0, 4).toString('ascii') === 'fLaC';
-                const isId3 = header.subarray(0, 3).toString('ascii') === 'ID3';
-                const isWebm = header[0] === 0x1a && header[1] === 0x45 && header[2] === 0xdf && header[3] === 0xa3;
-                const isMp3Sync = header[0] === 0xff && (header[1] & 0xe0) === 0xe0;
-                if (!isWav && !isOgg && !isFlac && !isId3 && !isWebm && !isMp3Sync) {
-                    return { valid: false, reason: 'Invalid audio file signature (expected WAV, WebM, OGG, FLAC, or MP3)' };
-                }
-            }
-            return { valid: true };
+            return this.validateBufferSignature(header, stat.size, kind);
         } catch {
             return { valid: false, reason: `Unable to validate ${kind.toLowerCase()} upload` };
         }

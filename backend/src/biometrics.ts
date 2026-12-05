@@ -131,27 +131,26 @@ export async function verifySHE256Match(
 }
 
 /**
- * Forensic Deepfake Analysis Engine
- * Analyzes raw buffer for compression artifacts, frequency cutoffs, and GAN signatures.
+ * Forensic Evidence Intake & Chain-of-Custody Hashing
+ * Computes cryptographic SHA-256 digest without modifying raw evidence bytes.
+ * Does NOT claim unimplemented neural deepfake classification.
  */
-export function analyzeForensicSample(fileBuffer: Buffer) {
-    // We do not run full spectral analysis in the node backend currently.
-    // In production this connects to the GPU service. 
-    // Defaulting to NORMAL / NOT DEEPFAKE unless verified otherwise by physical tests.
-    
+export function analyzeForensicSample(fileBuffer: Buffer, metadata: { filename?: string; mimeType?: string } = {}) {
+    const sha256 = crypto.createHash('sha256').update(fileBuffer).digest('hex');
+
     return {
-        isDeepfake: false,
-        confidence: 99,
-        artifacts: {
-            jitter: 0.01,
-            shimmer: 0.01,
-            hfCutoff: 22000,
-            compressionNoise: 'NORMAL'
+        isDeepfake: null as boolean | null,
+        deepfakeDetectionVerified: false,
+        verificationStatus: 'UNVERIFIED_BASELINE_HASH_ONLY',
+        confidence: 0,
+        chainOfCustody: {
+            sha256,
+            byteLength: fileBuffer.length,
+            mimeType: metadata.mimeType || 'application/octet-stream',
+            sanitizedFilename: metadata.filename || 'evidence.bin',
+            recordedAt: new Date().toISOString(),
+            immutableDigestVerified: true,
         },
-        metadata: {
-            format: 'RAW_PCM',
-            channels: 1,
-            sampleRate: 44100
-        }
+        note: 'Deepfake neural classification is not enabled in this node runtime; immutable SHA-256 evidence digest recorded.',
     };
 }

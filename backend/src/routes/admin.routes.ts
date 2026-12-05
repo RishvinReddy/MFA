@@ -1,6 +1,6 @@
 import express from 'express';
 import { requireActiveSession, requireAdministrator, requirePrivilegedAction } from '../middleware';
-import { getOverview, getStats, getUsers, createUser, getSessions, revokeSession, getAuditLogs, disableUser, enableUser, forceLogout, resetMfa, getSystemHealth, getAiTelemetry } from '../controllers/admin.controller';
+import { getOverview, getStats, getUsers, createUser, getSessions, revokeSession, getAuditLogs, disableUser, enableUser, forceLogout, resetMfa, getSystemHealth, getAiTelemetry, getMetrics } from '../controllers/admin.controller';
 
 const router = express.Router();
 
@@ -21,6 +21,7 @@ router.post('/user/:id/reset-mfa', requirePrivilegedAction, resetMfa);
 
 router.post('/stats', getStats);
 router.get('/system-health', getSystemHealth);
+router.get('/metrics', getMetrics);
 router.get('/ai-telemetry', getAiTelemetry);
 
 export default router;

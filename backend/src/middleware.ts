@@ -1,9 +1,10 @@
 import { Request, Response, NextFunction } from 'express';
-import rateLimit from 'express-rate-limit';
+import rateLimit, { MemoryStore } from 'express-rate-limit';
 import { verifyToken } from './authUtils';
 import { logger } from './utils/logger';
 import { RedisStore } from 'rate-limit-redis';
 import { cacheService } from './services/cache.service';
+import { metricsService } from './services/metrics.service';
 import prisma from './prisma';
 import { CryptoService } from './services/crypto.service';
 import { AuthenticatedPrincipal } from './types/express';
@@ -24,23 +25,144 @@ export class AppError extends Error {
 
 const sendCommand = async (...args: string[]) => {
     const client = (cacheService as any).client;
-    if (!client) {
+    if (!client || !cacheService.isConnected) {
         throw new Error('Redis is offline');
     }
     return client.call(...args);
 };
 
-// --- RATE LIMITER ---
+class ResilientRateLimitStore {
+    private redisStore: RedisStore;
+    private fallbackStore: MemoryStore;
+    private initOptions: any = null;
+    private redisInitPromise: Promise<boolean> | null = null;
+    private redisReady = false;
+    private lastWarnAt = 0;
+
+    constructor(prefix: string) {
+        this.redisStore = new RedisStore({ sendCommand, prefix });
+        this.fallbackStore = new MemoryStore();
+    }
+
+    init(options: any): void {
+        this.initOptions = options;
+        this.fallbackStore.init(options);
+    }
+
+    private async ensureRedisReady(): Promise<boolean> {
+        if (!cacheService.isConnected || !(cacheService as any).client) {
+            this.redisReady = false;
+            return false;
+        }
+        if (this.redisReady) return true;
+        if (!this.redisInitPromise && this.initOptions) {
+            this.redisInitPromise = Promise.resolve(this.redisStore.init(this.initOptions))
+                .then(() => {
+                    this.redisReady = true;
+                    return true;
+                })
+                .catch((err) => {
+                    this.redisReady = false;
+                    this.noteFallback(err);
+                    return false;
+                })
+                .finally(() => {
+                    this.redisInitPromise = null;
+                });
+        }
+        return this.redisInitPromise ? this.redisInitPromise : false;
+    }
+
+    private noteFallback(err?: any) {
+        metricsService.recordRateLimitFallback();
+        const now = Date.now();
+        if (now - this.lastWarnAt >= 60_000) {
+            this.lastWarnAt = now;
+            logger.warn('[RateLimiter] Redis unavailable; enforcing in-memory rate limit fallback', {
+                reason: err?.message || 'Redis disconnected',
+            });
+        }
+    }
+
+    async get(key: string) {
+        if (await this.ensureRedisReady()) {
+            try {
+                return await this.redisStore.get(key);
+            } catch (err) {
+                this.redisReady = false;
+                this.noteFallback(err);
+            }
+        }
+        return this.fallbackStore.get(key);
+    }
+
+    async increment(key: string) {
+        if (await this.ensureRedisReady()) {
+            try {
+                return await this.redisStore.increment(key);
+            } catch (err) {
+                this.redisReady = false;
+                this.noteFallback(err);
+            }
+        } else {
+            this.noteFallback();
+        }
+        return this.fallbackStore.increment(key);
+    }
+
+    async decrement(key: string) {
+        if (await this.ensureRedisReady()) {
+            try {
+                return await this.redisStore.decrement(key);
+            } catch {
+                this.redisReady = false;
+            }
+        }
+        return this.fallbackStore.decrement(key);
+    }
+
+    async resetKey(key: string) {
+        if (await this.ensureRedisReady()) {
+            try {
+                await this.redisStore.resetKey(key);
+            } catch {
+                this.redisReady = false;
+            }
+        }
+        return this.fallbackStore.resetKey(key);
+    }
+
+    async resetAll() {
+        return this.fallbackStore.resetAll();
+    }
+
+    shutdown() {
+        if (typeof this.fallbackStore.shutdown === 'function') {
+            this.fallbackStore.shutdown();
+        }
+    }
+}
+
+export const loginLimiterStore = new ResilientRateLimitStore(
+    process.env.NODE_ENV === 'test'
+        ? `bioshield:rl:test:${process.env.TEST_SUITE_ID || 'default'}:login:`
+        : 'bioshield:rl:login:'
+);
+
+export const apiLimiterStore = new ResilientRateLimitStore(
+    process.env.NODE_ENV === 'test'
+        ? `bioshield:rl:test:${process.env.TEST_SUITE_ID || 'default'}:api:`
+        : 'bioshield:rl:api:'
+);
+
+// --- RATE LIMITER (Never bypasses limits if Redis drops; falls back to MemoryStore) ---
 export const loginLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     max: 20,
     standardHeaders: true,
     legacyHeaders: false,
-    store: new RedisStore({
-        sendCommand: sendCommand,
-        prefix: process.env.NODE_ENV === 'test' ? `bioshield:rl:test:${process.env.TEST_SUITE_ID || 'default'}:login:` : 'bioshield:rl:login:'
-    }),
-    passOnStoreError: true,
+    store: loginLimiterStore as any,
+    passOnStoreError: false,
     message: {
         success: false,
         error: {
@@ -55,11 +177,8 @@ export const apiLimiter = rateLimit({
     max: 100,
     standardHeaders: true,
     legacyHeaders: false,
-    store: new RedisStore({
-        sendCommand: sendCommand,
-        prefix: process.env.NODE_ENV === 'test' ? `bioshield:rl:test:${process.env.TEST_SUITE_ID || 'default'}:api:` : 'bioshield:rl:api:'
-    }),
-    passOnStoreError: true,
+    store: apiLimiterStore as any,
+    passOnStoreError: false,
     message: {
         success: false,
         error: {
